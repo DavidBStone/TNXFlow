@@ -1,0 +1,72 @@
+# ==========================================================
+# TrinetX_ETL repository exclusions
+# Track reviewed code and documentation only.
+# ==========================================================
+
+# --- Data files and analytical outputs ---
+*.csv
+*.tsv
+*.parquet
+*.arrow
+*.feather
+*.jsonl
+*.ndjson
+
+# --- Databases ---
+*.duckdb
+*.duckdb.wal
+*.db
+*.sqlite
+*.sqlite3
+
+# --- Logs and runtime output ---
+*.log
+*.out
+*.err
+logs/
+output/
+outputs/
+results/
+
+# --- Temporary and scratch files ---
+tmp/
+temp/
+scratch/
+*.tmp
+*.temp
+*.swp
+*.swo
+*~
+
+# --- Secrets and environment files ---
+.env
+.env.*
+*.pem
+*.key
+*.token
+*credentials*
+*secret*
+
+# --- Archives ---
+*.zip
+*.tar
+*.tar.gz
+*.tgz
+*.7z
+*.gz
+
+# --- Python, R, VS Code, and OS clutter ---
+__pycache__/
+*.py[cod]
+.Rhistory
+.RData
+.Rproj.user/
+.vscode/
+.DS_Store
+Thumbs.db
+
+# --- Historical working archive: exclude from initial repository ---
+
+Archive/
+
+*.status

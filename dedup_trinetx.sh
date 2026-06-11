@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 
+#Author: David B. Stone
 #Removes exact row duplicates from raw trinetx csv tables and saves in a new directory  
 set -euo pipefail
 

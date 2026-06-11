@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+
+#Removes exact row duplicates from raw trinetx csv tables and saves in a new directory  
 set -euo pipefail
 
 RAW_DIR="/mnt/dev/sda1/Trinetx_2025"

@@ -46,6 +46,8 @@ scratch/
 *.token
 *credentials*
 *secret*
+.codex
+.agents
 
 # --- Archives ---
 *.zip

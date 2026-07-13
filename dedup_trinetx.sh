@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+#Author: David B. Stone
+#Removes exact row duplicates from raw trinetx csv tables and saves in a new directory 
+
 set -euo pipefail
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" >/dev/null 2>&1 && pwd)"

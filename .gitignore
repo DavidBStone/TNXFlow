@@ -72,3 +72,11 @@ Thumbs.db
 Archive/
 
 *.status
+
+# --- Nextflow runtime artifacts ---
+nextflow_etl/.nextflow/
+nextflow_etl/nextflow_home/
+nextflow_etl/nextflow_logs/
+nextflow_etl/nextflow_state/
+nextflow_etl/nextflow_work/
+

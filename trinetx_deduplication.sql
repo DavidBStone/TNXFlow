@@ -21,13 +21,13 @@
 -- files go if the job needs workspace while it runs.
 PRAGMA threads = 16;
 PRAGMA memory_limit = '460GB';
-PRAGMA temp_directory = '/mnt/dev/nvme1n1p1/tmp_duckdb_trinetx_dedup';
+PRAGMA temp_directory = '__TEMP_DIR__';
 SET preserve_insertion_order = false;
 
 -- This variable centralizes the formatted TriNetX input directory so parquet
 -- reads do not repeat the same path throughout the script. Database attach
 -- paths are rendered directly by the shell wrapper for each phase.
-SET VARIABLE tnx_dir = '/mnt/dev/sda1/Trinetx_2025_formatted';
+SET VARIABLE tnx_dir = '__TNX_DIR__';
 
 
 

@@ -1,63 +1,110 @@
 #!/usr/bin/env bash
-#Author: David B. Stone
-#Removes exact row duplicates from raw trinetx csv tables and saves in a new directory 
+# Author: David B. Stone
+# Removes exact row duplicates from raw TriNetX CSV tables and saves them in a new directory.
 
 set -euo pipefail
 
-SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" >/dev/null 2>&1 && pwd)"
+###############################################################################
+# Initialization
+###############################################################################
+
+[[ $# -eq 0 ]] || { echo "This wrapper accepts no command-line arguments; run it through Nextflow." >&2; exit 2; }
+
 STAMP="$(date +%F_%H%M%S)"
 
-RAW_DIR="${RAW_DIR:-/mnt/dev/sda1/Trinetx_2025}"
-OUT_DIR="${OUT_DIR:-/mnt/dev/sda1/Trinetx_2025_dedup26}"
-TMP_BASE="${TMP_BASE:-/mnt/dev/nvme1n1p1/tmp_sort_trinetx_1M}"
-LOG_DIR="${LOG_DIR:-$SCRIPT_DIR/logs}"
-LOG_FILE="${LOG_FILE:-$LOG_DIR/dedup_trinetx_${STAMP}.log}"
+RAW_DIR="${RAW_DIR:?Set RAW_DIR through Nextflow}"
+OUT_DIR="${OUT_DIR:?Set OUT_DIR through Nextflow}"
+TEMP_BASE="${TEMP_BASE:?Set TEMP_BASE through Nextflow}"
+LOG_DIR="${LOG_DIR:?Set LOG_DIR through Nextflow}"
+LOG_FILE="$LOG_DIR/dedup_trinetx_${STAMP}.log"
 
 SORT_MEM="${SORT_MEM:-256G}"
 PARALLEL="${PARALLEL:-32}"
 
 CURRENT_TMPDIR=""
 CURRENT_TMP_OUT=""
+CURRENT_TABLE=""
+PROCESSED_COUNT=0
 
-cleanup() {
-  local status=$?
-  trap - EXIT INT TERM HUP
-  if [[ -n "$CURRENT_TMPDIR" ]]; then
-    rm -rf "$CURRENT_TMPDIR"
-  fi
-  if [[ -n "$CURRENT_TMP_OUT" ]]; then
-    rm -f "$CURRENT_TMP_OUT"
-  fi
-  exit "$status"
-}
-trap cleanup EXIT INT TERM HUP
+###############################################################################
+# Working directories and cleanup
+###############################################################################
 
-mkdir -p "$OUT_DIR" "$TMP_BASE" "$LOG_DIR"
+mkdir -p "$OUT_DIR" "$TEMP_BASE" "$LOG_DIR"
 
 log() {
   printf '[%s] %s\n' "$(date --iso-8601=seconds)" "$*" | tee -a "$LOG_FILE"
 }
 
+cleanup() {
+  local status=$?
+  trap - EXIT INT TERM HUP
+  set +e
+  if [[ "$status" -ne 0 ]]; then
+    log "FAILED table=${CURRENT_TABLE:-none} exit_status=$status"
+  fi
+  if [[ -n "$CURRENT_TMPDIR" ]]; then
+    rm -rf -- "$CURRENT_TMPDIR"
+  fi
+  if [[ -n "$CURRENT_TMP_OUT" ]]; then
+    rm -f -- "$CURRENT_TMP_OUT"
+  fi
+  exit "$status"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
+
+###############################################################################
+# Input and requirement validation
+###############################################################################
+
+[[ -d "$RAW_DIR" ]] || { log "ERROR: missing RAW_DIR: $RAW_DIR"; exit 2; }
+[[ -r "$RAW_DIR" ]] || { log "ERROR: RAW_DIR is not readable: $RAW_DIR"; exit 2; }
+[[ -w "$OUT_DIR" ]] || { log "ERROR: OUT_DIR is not writable: $OUT_DIR"; exit 2; }
+[[ -w "$TEMP_BASE" ]] || { log "ERROR: TEMP_BASE is not writable: $TEMP_BASE"; exit 2; }
+[[ "$PARALLEL" =~ ^[1-9][0-9]*$ ]] || { log "ERROR: PARALLEL must be a positive integer: $PARALLEL"; exit 2; }
+
+for required_command in head tail sort tee; do
+  command -v "$required_command" >/dev/null 2>&1 || {
+    log "ERROR: required command not found: $required_command"
+    exit 2
+  }
+done
+
+shopt -s nullglob
+INPUT_FILES=("$RAW_DIR"/*.csv)
+(( ${#INPUT_FILES[@]} > 0 )) || { log "ERROR: no CSV input files found in $RAW_DIR"; exit 2; }
+
+###############################################################################
+# Run-configuration logging
+###############################################################################
+
 start_epoch="$(date +%s)"
 log "Starting TriNetX CSV deduplication"
 log "RAW_DIR=$RAW_DIR"
 log "OUT_DIR=$OUT_DIR"
-log "TMP_BASE=$TMP_BASE"
+log "TEMP_BASE=$TEMP_BASE"
+log "LOG_FILE=$LOG_FILE"
+log "INPUT_COUNT=${#INPUT_FILES[@]}"
 log "SORT_MEM=$SORT_MEM PARALLEL=$PARALLEL"
 
-shopt -s nullglob
-for IN in "$RAW_DIR"/*.csv; do
+###############################################################################
+# Processing
+###############################################################################
+
+for IN in "${INPUT_FILES[@]}"; do
   base="$(basename "$IN")"
   OUT="$OUT_DIR/$base"
-  TMP_OUT="$OUT.tmp.$STAMP.$$"
+  TMP_OUT="$OUT.tmp"
+  TMPDIR="$TEMP_BASE/raw_dedup_$base.tmp"
+  CURRENT_TABLE="$base"
 
-  # Skip if output exists and is non-empty
-  if [[ -s "$OUT" ]]; then
-    log "SKIP $base: existing output"
-    continue
-  fi
+  # Remove wrapper-owned partials left by an interrupted prior execution.
+  rm -rf -- "$TMPDIR"
+  rm -f -- "$TMP_OUT"
 
-  TMPDIR="$TMP_BASE/$base.tmp"
   CURRENT_TMPDIR="$TMPDIR"
   CURRENT_TMP_OUT="$TMP_OUT"
   mkdir -p "$TMPDIR"
@@ -65,18 +112,33 @@ for IN in "$RAW_DIR"/*.csv; do
   log "START $base"
   head -n 1 "$IN" > "$TMP_OUT"
 
+  #Remove hashrow dupes
   tail -n +2 "$IN" \
     | LC_ALL=C sort -u --parallel="$PARALLEL" -S "$SORT_MEM" -T "$TMPDIR" \
     >> "$TMP_OUT"
 
+  #############################################################################
+  # Final output
+  #############################################################################
+
+  [[ -s "$TMP_OUT" ]] || { log "FAIL $base: expected staged output is missing or empty: $TMP_OUT"; exit 1; }
   mv -f "$TMP_OUT" "$OUT"
   rm -rf "$TMPDIR"
   CURRENT_TMPDIR=""
   CURRENT_TMP_OUT=""
+  ((PROCESSED_COUNT+=1))
   log "DONE $base"
+  CURRENT_TABLE=""
 done
+
+###############################################################################
+# Final log
+###############################################################################
 
 end_epoch="$(date +%s)"
 elapsed="$((end_epoch - start_epoch))"
 
+log "TriNetX CSV deduplication completed successfully"
+log "PROCESSED_COUNT=$PROCESSED_COUNT"
+log "FINAL_OUTPUT_DIR=$OUT_DIR"
 log "$(printf 'Total elapsed: %dh %dm %ds' "$((elapsed/3600))" "$(((elapsed%3600)/60))" "$((elapsed%60))")"

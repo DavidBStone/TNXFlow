@@ -3,9 +3,9 @@
 -- Package cdm_build.duckdb into a final OMOP CDM v5.4 DuckDB database.
 --
 -- Default paths are rendered by run_final_omop_build.sh for:
---   /mnt/dev/sda1/OMOP/cdm_build.duckdb
---   /mnt/dev/sda1/Trinetx_2025
---   /mnt/dev/sda1/OMOP/omop_vocab/vocab
+--   <omop_dir>/cdm_build.duckdb
+--   <raw_dir>
+--   <vocab_dir>
 --
 -- Dummy date sentinel: DATE '1900-01-01' is used where cohort or observation-period dates would otherwise be NULL; original rows are preserved in meta tables.
 --
@@ -14,7 +14,7 @@
 -- Runtime behavior and final database initialization.
 PRAGMA threads = 48;
 PRAGMA memory_limit = '480GB';
-PRAGMA temp_directory = '/mnt/dev/nvme1n1p1/tmp_duckdb_final_omop_build';
+PRAGMA temp_directory = '__TEMP_DIR__';
 SET max_temp_directory_size = '3200GB';
 SET preserve_insertion_order = false;
 

@@ -28,12 +28,12 @@
 -- prepares the final SQL for a specific machine or environment.
 PRAGMA threads=48;
 PRAGMA memory_limit='460GB';
-PRAGMA temp_directory='/mnt/dev/nvme1n1p1/tmp_duckdb_trinetx';
+PRAGMA temp_directory='__TEMP_DIR__';
 SET preserve_insertion_order=false;
 
 -- Path to the formatted TriNetX parquet. The shell wrapper replaces this value
 -- at runtime so the SQL template can be reused by the wrapper.
-SET VARIABLE tnx_dir = '/mnt/dev/sda1/Trinetx_2025_formatted';
+SET VARIABLE tnx_dir = '__TNX_DIR__';
 
 -- Start with a clean working schema so reruns do not accidentally reuse
 -- tables from a previous execution.

@@ -1,67 +1,20 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-usage() {
-  cat >&2 <<'USAGE'
-Usage: run_trinetx_deduplication.sh [all]
+###############################################################################
+# Initialization
+###############################################################################
 
-Runs TriNetX deduplication with explicit steps for:
-  1. row-level patient+encounter+date duplicate removal,
-  2. unlinked_encounters removal,
-  3. reassignment_losers domain rewriting,
-  4. redated_encounters date correction.
+# Applies TriNetX encounter and clinical-record deduplication rules.
+[[ $# -eq 0 ]] || { echo "This wrapper accepts no command-line arguments; run it through Nextflow." >&2; exit 2; }
 
-The argument may be omitted; the only supported mode is the complete one-shot
-"all" workflow.
-
-Important environment overrides:
-  DUCKDB_BIN, TNX_DIR, DUPCHECK_DB, DB_FILE, SQL_FILE, LOG_DIR
-  TEMP_BASE, RUN_ROOT, NUMACTL
-
-Duplicate-count schedule:
-  lab 28/300GB + procedure 20/160GB
-  diagnosis 26/250GB + vitals 22/210GB
-  medication 48/460GB, then consolidation 48/460GB
-  COUNT_CONSOLIDATION_THREADS=48
-  COUNT_CONSOLIDATION_MEM_LIMIT=460GB
-
-Other phase tuning:
-  PREP_THREADS=16              PREP_MEM_LIMIT=460GB
-  MAP_THREADS=8                MAP_MEM_LIMIT=360GB
-  DOMAIN_SMALL_THREADS=4       DOMAIN_SMALL_MEM_LIMIT=160GB
-  DOMAIN_LARGE_THREADS=4       DOMAIN_LARGE_MEM_LIMIT=360GB
-  MERGE_THREADS=2              MERGE_MEM_LIMIT=240GB
-  FINALIZE_THREADS=2           FINALIZE_MEM_LIMIT=360GB
-
-Domain rewrite scheduling:
-  DOMAIN_PARALLEL_JOBS=2
-
-Output:
-  Final self-contained deduplication DB:
-    /mnt/dev/sda1/Trinetx_2025_formatted/deduplication.duckdb
-
-Scratch:
-  Duplicate-count and domain worker DBs live under RUN_ROOT and are removed
-  after a successful run.
-USAGE
-  exit 2
-}
-
-if [[ "${1:-}" == "-h" || "${1:-}" == "--help" ]]; then
-  usage
-fi
-
-MODE="${1:-all}"
-[[ "$MODE" == "all" ]] || usage
-
-SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" >/dev/null 2>&1 && pwd)"
-TNX_DIR="${TNX_DIR:-/mnt/dev/sda1/Trinetx_2025_formatted}"
-DUPCHECK_DB="${DUPCHECK_DB:-$TNX_DIR/trinetx_duplicate_check.duckdb}"
-DB_FILE="${DB_FILE:-$TNX_DIR/deduplication.duckdb}"
-SQL_FILE="${SQL_FILE:-$SCRIPT_DIR/trinetx_deduplication.sql}"
-LOG_DIR="${LOG_DIR:-$SCRIPT_DIR/logs}"
-TEMP_BASE="${TEMP_BASE:-/mnt/dev/nvme1n1p1/tmp_duckdb_trinetx_dedup}"
-DUCKDB_BIN="${DUCKDB_BIN:-/home/davidbstone_admin/.duckdb/cli/1.4.4/duckdb}"
+TNX_DIR="${TNX_DIR:?Set TNX_DIR through Nextflow}"
+DUPCHECK_DB="$TNX_DIR/trinetx_duplicate_check.duckdb"
+DB_FILE="$TNX_DIR/deduplication.duckdb"
+SQL_FILE="${SQL_FILE:?Set SQL_FILE through Nextflow}"
+LOG_DIR="${LOG_DIR:?Set LOG_DIR through Nextflow}"
+TEMP_BASE="${TEMP_BASE:?Set TEMP_BASE through Nextflow}"
+DUCKDB_BIN="${DUCKDB_BIN:?Set DUCKDB_BIN through Nextflow}"
 
 COUNT_CONSOLIDATION_THREADS="${COUNT_CONSOLIDATION_THREADS:-48}"
 COUNT_CONSOLIDATION_MEM_LIMIT="${COUNT_CONSOLIDATION_MEM_LIMIT:-460GB}"
@@ -93,15 +46,16 @@ NUMACTL="${NUMACTL:-1}"
 DUPLICATE_COUNT_SCHEDULE="lab:${LAB_COUNT_THREADS}:${LAB_COUNT_MEM_LIMIT},procedure:${PROCEDURE_COUNT_THREADS}:${PROCEDURE_COUNT_MEM_LIMIT};diagnosis:${DIAGNOSIS_COUNT_THREADS}:${DIAGNOSIS_COUNT_MEM_LIMIT},vitals:${VITALS_COUNT_THREADS}:${VITALS_COUNT_MEM_LIMIT};medication:${MEDICATION_COUNT_THREADS}:${MEDICATION_COUNT_MEM_LIMIT}"
 
 STAMP="$(date +%F_%H%M%S)"
-RUN_ROOT="${RUN_ROOT:-$TEMP_BASE/run_${STAMP}_$$}"
+START_EPOCH="$(date +%s)"
+RUN_ROOT="$TEMP_BASE/run_${STAMP}_$$"
 PHASE_SQL_DIR="$RUN_ROOT/rendered_sql"
 DUCKDB_TEMP_DIR="$RUN_ROOT/duckdb_temp"
 WORKDIR="$RUN_ROOT/work"
 DOMAIN_DB_DIR="$RUN_ROOT/domain_dbs"
 DUPLICATE_COUNT_DB_DIR="$RUN_ROOT/duplicate_count_dbs"
-STAGE_DB="${STAGE_DB:-$RUN_ROOT/dedup_stage.duckdb}"
+STAGE_DB="$RUN_ROOT/dedup_stage.duckdb"
+WORK_DB_FILE="${DB_FILE}.tmp"
 LOG_FILE="$LOG_DIR/trinetx_deduplication_${STAMP}.log"
-MANIFEST="$RUN_ROOT/manifest.txt"
 
 log() {
   local ts
@@ -155,6 +109,8 @@ validate_inputs() {
     validate_positive_int "${pair%%:*}" "${pair#*:}"
   done
   [[ -x "$DUCKDB_BIN" ]] || { echo "DuckDB binary is missing or not executable: $DUCKDB_BIN" >&2; exit 2; }
+  command -v python3 >/dev/null 2>&1 || { echo "Python 3 not found" >&2; exit 2; }
+  [[ -x /usr/bin/time ]] || { echo "Required executable not found: /usr/bin/time" >&2; exit 2; }
   [[ -d "$TNX_DIR" ]] || { echo "Missing TNX_DIR: $TNX_DIR" >&2; exit 2; }
   [[ -f "$SQL_FILE" ]] || { echo "Missing SQL file: $SQL_FILE" >&2; exit 2; }
   [[ -f "$DUPCHECK_DB" ]] || { echo "Missing duplicate-check DB: $DUPCHECK_DB" >&2; exit 2; }
@@ -335,7 +291,7 @@ def sql_quote(value: str) -> str:
 
 def replace_one(pattern: str, replacement: str, label: str) -> None:
     global sql
-    sql, count = re.subn(pattern, replacement, sql, flags=re.MULTILINE)
+    sql, count = re.subn(pattern, lambda _: replacement, sql, flags=re.MULTILINE)
     if count != 1:
         raise SystemExit(f"Expected exactly 1 {label} setting in rendered SQL, found {count}")
 
@@ -383,19 +339,18 @@ run_duckdb_phase() {
 
   log "Starting phase=$phase db=$db_path sql=$sql_path"
 
-  set +e
+  local -a duckdb_cmd=("$DUCKDB_BIN" "$db_path" -bail -f "$sql_path")
   if [[ "$NUMACTL" == "1" ]] && command -v numactl >/dev/null 2>&1; then
-    /usr/bin/time -o "$time_output" -f 'elapsed_sec=%e cpu_pct=%P max_rss_kb=%M' \
-      numactl --interleave=all \
-      "$DUCKDB_BIN" "$db_path" -bail -f "$sql_path" </dev/null >"$run_output" 2>&1
-  else
-    /usr/bin/time -o "$time_output" -f 'elapsed_sec=%e cpu_pct=%P max_rss_kb=%M' \
-      "$DUCKDB_BIN" "$db_path" -bail -f "$sql_path" </dev/null >"$run_output" 2>&1
+    duckdb_cmd=(numactl --interleave=all "${duckdb_cmd[@]}")
   fi
+
+  set +e
+  /usr/bin/time -o "$time_output" -f 'elapsed_sec=%e cpu_pct=%P max_rss_kb=%M' \
+    "${duckdb_cmd[@]}" </dev/null >"$run_output" 2>&1
   cmd_status=$?
   set -e
 
-  local elapsed elapsed_sec cpu_pct max_rss_kb max_rss_gb temp_bytes primary_db_bytes final_db_bytes extra_db_bytes
+  local elapsed elapsed_sec cpu_pct max_rss_kb max_rss_gb temp_bytes primary_db_bytes work_db_bytes extra_db_bytes
   elapsed=$(($(date +%s) - start_epoch))
   elapsed_sec=$(tr ' ' '\n' < "$time_output" | awk -F= '/^elapsed_sec=/ {print $2}' | tail -n 1)
   cpu_pct=$(tr ' ' '\n' < "$time_output" | awk -F= '/^cpu_pct=/ {print $2}' | tail -n 1)
@@ -403,7 +358,7 @@ run_duckdb_phase() {
   max_rss_gb=$(gb_from_kb "${max_rss_kb:-0}")
   temp_bytes=$(dir_bytes "$phase_temp_dir")
   primary_db_bytes=$(file_bytes "$db_path")
-  final_db_bytes=$(file_bytes "$DB_FILE")
+  work_db_bytes=$(file_bytes "$WORK_DB_FILE")
   if [[ -n "$extra_db_path" ]]; then
     extra_db_bytes=$(file_bytes "$extra_db_path")
   else
@@ -416,11 +371,11 @@ run_duckdb_phase() {
       cat "$run_output"
       echo "----- End DuckDB error output: phase=$phase -----"
     } >> "$LOG_FILE"
-    log "FAILED phase=$phase exit_code=$cmd_status elapsed_sec=${elapsed_sec:-$elapsed} cpu_pct=${cpu_pct:-na} max_rss_gb=$max_rss_gb temp_bytes=$temp_bytes primary_db_bytes=$primary_db_bytes final_db_bytes=$final_db_bytes extra_db_bytes=$extra_db_bytes"
+    log "FAILED phase=$phase exit_code=$cmd_status elapsed_sec=${elapsed_sec:-$elapsed} cpu_pct=${cpu_pct:-na} max_rss_gb=$max_rss_gb temp_bytes=$temp_bytes primary_db_bytes=$primary_db_bytes work_db_bytes=$work_db_bytes extra_db_bytes=$extra_db_bytes"
     return "$cmd_status"
   fi
 
-  log "Completed phase=$phase elapsed_sec=${elapsed_sec:-$elapsed} cpu_pct=${cpu_pct:-na} max_rss_gb=$max_rss_gb temp_bytes=$temp_bytes primary_db_bytes=$primary_db_bytes final_db_bytes=$final_db_bytes extra_db_bytes=$extra_db_bytes"
+  log "Completed phase=$phase elapsed_sec=${elapsed_sec:-$elapsed} cpu_pct=${cpu_pct:-na} max_rss_gb=$max_rss_gb temp_bytes=$temp_bytes primary_db_bytes=$primary_db_bytes work_db_bytes=$work_db_bytes extra_db_bytes=$extra_db_bytes"
 }
 
 run_one_duplicate_count() {
@@ -430,7 +385,7 @@ run_one_duplicate_count() {
   sql="$PHASE_SQL_DIR/duplicate_counts_${duplicate_count}.sql"
   rm -f "$db" "$db.wal"
   render_sql duplicate_counts "$sql" "$DUCKDB_TEMP_DIR/duplicate_counts_$duplicate_count" "$threads" "$mem_limit" "$duplicate_count"
-  run_duckdb_phase "duplicate_counts_$duplicate_count" "$db" "$sql" "$WORKDIR/duplicate_counts_$duplicate_count" "$db"
+  run_duckdb_phase "duplicate_counts_$duplicate_count" "$db" "$sql" "$WORKDIR/duplicate_counts_$duplicate_count"
 }
 
 run_duplicate_counts() {
@@ -459,13 +414,13 @@ run_consolidate_duplicate_counts() {
 run_prep() {
   local sql="$PHASE_SQL_DIR/00_prep.sql"
   render_sql prep "$sql" "$DUCKDB_TEMP_DIR/prep" "$PREP_THREADS" "$PREP_MEM_LIMIT"
-  run_duckdb_phase prep "$DB_FILE" "$sql" "$WORKDIR/00_prep"
+  run_duckdb_phase prep "$WORK_DB_FILE" "$sql" "$WORKDIR/00_prep"
 }
 
 run_map() {
   local sql="$PHASE_SQL_DIR/10_map.sql"
   render_sql map "$sql" "$DUCKDB_TEMP_DIR/map" "$MAP_THREADS" "$MAP_MEM_LIMIT"
-  run_duckdb_phase map "$DB_FILE" "$sql" "$WORKDIR/10_map"
+  run_duckdb_phase map "$WORK_DB_FILE" "$sql" "$WORKDIR/10_map"
 }
 
 run_one_domain() {
@@ -478,7 +433,7 @@ run_one_domain() {
   sql="$PHASE_SQL_DIR/domain_${domain}.sql"
   rm -f "$domain_db" "$domain_db.wal"
   render_sql domain "$sql" "$DUCKDB_TEMP_DIR/domain_$domain" "$threads" "$mem_limit" "$domain"
-  run_duckdb_phase "domain_$domain" "$domain_db" "$sql" "$WORKDIR/domain_$domain" "$domain_db"
+  run_duckdb_phase "domain_$domain" "$domain_db" "$sql" "$WORKDIR/domain_$domain"
 }
 
 wait_wave() {
@@ -513,10 +468,8 @@ run_domain_group_parallel() {
 run_domains() {
   local -a small_domains=(procedure medication_drug diagnosis vitals)
   local -a large_domains=(lab_result medication_ingredient)
-  log "Starting Step 3 domain rewrites: small=(${small_domains[*]:-}) large=(${large_domains[*]:-}) parallel_jobs=$DOMAIN_PARALLEL_JOBS"
-  if (( ${#small_domains[@]} > 0 )); then
-    run_domain_group_parallel "${small_domains[@]}"
-  fi
+  log "Starting Step 3 domain rewrites: small=(${small_domains[*]}) large=(${large_domains[*]}) parallel_jobs=$DOMAIN_PARALLEL_JOBS"
+  run_domain_group_parallel "${small_domains[@]}"
   local domain
   for domain in "${large_domains[@]}"; do
     log "Starting large-domain rewrite serially: $domain"
@@ -532,7 +485,7 @@ merge_one_domain() {
   [[ -f "$domain_db" ]] || { echo "Missing domain DB for merge: $domain_db" >&2; exit 2; }
   sql="$PHASE_SQL_DIR/merge_${domain}.sql"
   render_sql merge "$sql" "$DUCKDB_TEMP_DIR/merge_$domain" "$MERGE_THREADS" "$MERGE_MEM_LIMIT" "$domain"
-  run_duckdb_phase "merge_$domain" "$DB_FILE" "$sql" "$WORKDIR/merge_$domain" "$domain_db"
+  run_duckdb_phase "merge_$domain" "$WORK_DB_FILE" "$sql" "$WORKDIR/merge_$domain" "$domain_db"
 }
 
 run_merge() {
@@ -548,12 +501,12 @@ run_merge() {
 run_finalize() {
   local sql="$PHASE_SQL_DIR/99_finalize.sql"
   render_sql finalize "$sql" "$DUCKDB_TEMP_DIR/finalize" "$FINALIZE_THREADS" "$FINALIZE_MEM_LIMIT"
-  run_duckdb_phase finalize "$DB_FILE" "$sql" "$WORKDIR/99_finalize"
+  run_duckdb_phase finalize "$WORK_DB_FILE" "$sql" "$WORKDIR/99_finalize"
 }
 
 log_validation_metrics() {
   log "Final deduplication validation metrics:"
-  "$DUCKDB_BIN" -readonly "$DB_FILE" -box -c "
+  "$DUCKDB_BIN" -readonly "$WORK_DB_FILE" -box -c "
 SELECT step, metric, metric_value
 FROM dedup.deduplication_validation_metrics
 ORDER BY
@@ -569,27 +522,56 @@ ORDER BY
 " 2>&1 | tee -a "$LOG_FILE"
 }
 
-cleanup_success() {
+validate_run_root() {
   if [[ -z "$RUN_ROOT" || "$RUN_ROOT" == "/" || "$RUN_ROOT" == "$TEMP_BASE" || "$RUN_ROOT" != "$TEMP_BASE"/run_* ]]; then
     echo "Refusing to remove suspicious RUN_ROOT: $RUN_ROOT" >&2
-    exit 2
+    return 2
   fi
-  log "Removing successful-run scratch directory: $RUN_ROOT"
-  rm -rf "$RUN_ROOT"
 }
 
-validate_inputs
+cleanup() {
+  local status=$?
+  trap - EXIT INT TERM HUP
+  rm -f "$WORK_DB_FILE" "$WORK_DB_FILE.wal"
+  rm -rf "$RUN_ROOT"
+  exit "$status"
+}
+
+###############################################################################
+# Working directories and cleanup
+###############################################################################
+
+validate_run_root
+rm -rf "$RUN_ROOT"
+rm -f "$WORK_DB_FILE" "$WORK_DB_FILE.wal"
+trap cleanup EXIT INT TERM HUP
 mkdir -p "$LOG_DIR" "$PHASE_SQL_DIR" "$DUCKDB_TEMP_DIR" "$WORKDIR" "$DOMAIN_DB_DIR" "$DUPLICATE_COUNT_DB_DIR" "$(dirname "$DB_FILE")" "$(dirname "$STAGE_DB")" "$TEMP_BASE"
+
+###############################################################################
+# Input and requirement validation
+###############################################################################
+
+validate_inputs
+
+###############################################################################
+# Execution staging
+###############################################################################
+
+# SQL rendering and command construction occur within each processing phase.
+
+###############################################################################
+# Run-configuration logging
+###############################################################################
 
 {
   echo "== TriNetX deduplication =="
   echo "START                    : $(date --iso-8601=seconds)"
-  echo "MODE                     : $MODE"
   echo "DUCKDB                   : $DUCKDB_BIN"
   echo "SQL_FILE                 : $SQL_FILE"
   echo "TNX_DIR                  : $TNX_DIR"
   echo "DUPCHECK_DB              : $DUPCHECK_DB"
   echo "DB_FILE                  : $DB_FILE"
+  echo "WORK_DB_FILE             : $WORK_DB_FILE"
   echo "DOMAIN_DB_DIR            : $DOMAIN_DB_DIR"
   echo "DUPLICATE_COUNT_DB_DIR   : $DUPLICATE_COUNT_DB_DIR"
   echo "DUPLICATE_COUNT_SCHEDULE : $DUPLICATE_COUNT_SCHEDULE"
@@ -606,36 +588,11 @@ mkdir -p "$LOG_DIR" "$PHASE_SQL_DIR" "$DUCKDB_TEMP_DIR" "$WORKDIR" "$DOMAIN_DB_D
   echo "LOG_FILE                 : $LOG_FILE"
   echo "Disk free                :"
   df -h "$TNX_DIR" "$TEMP_BASE" 2>/dev/null || df -h "$TNX_DIR"
-} | tee "$LOG_FILE"
+} | tee -a "$LOG_FILE"
 
-cat > "$MANIFEST" <<EOF_MANIFEST
-MODE=$MODE
-TNX_DIR=$TNX_DIR
-DB_FILE=$DB_FILE
-DOMAIN_DB_DIR=$DOMAIN_DB_DIR
-DUPLICATE_COUNT_DB_DIR=$DUPLICATE_COUNT_DB_DIR
-DUPLICATE_COUNT_SCHEDULE=$DUPLICATE_COUNT_SCHEDULE
-COUNT_CONSOLIDATION_THREADS=$COUNT_CONSOLIDATION_THREADS
-COUNT_CONSOLIDATION_MEM_LIMIT=$COUNT_CONSOLIDATION_MEM_LIMIT
-PREP_THREADS=$PREP_THREADS
-PREP_MEM_LIMIT=$PREP_MEM_LIMIT
-MAP_THREADS=$MAP_THREADS
-MAP_MEM_LIMIT=$MAP_MEM_LIMIT
-DOMAIN_SMALL_THREADS=$DOMAIN_SMALL_THREADS
-DOMAIN_SMALL_MEM_LIMIT=$DOMAIN_SMALL_MEM_LIMIT
-DOMAIN_LARGE_THREADS=$DOMAIN_LARGE_THREADS
-DOMAIN_LARGE_MEM_LIMIT=$DOMAIN_LARGE_MEM_LIMIT
-DOMAIN_PARALLEL_JOBS=$DOMAIN_PARALLEL_JOBS
-RUN_ROOT=$RUN_ROOT
-STAGE_DB=$STAGE_DB
-PHASE_SQL_DIR=$PHASE_SQL_DIR
-DUCKDB_TEMP_DIR=$DUCKDB_TEMP_DIR
-MERGE_THREADS=$MERGE_THREADS
-MERGE_MEM_LIMIT=$MERGE_MEM_LIMIT
-FINALIZE_THREADS=$FINALIZE_THREADS
-FINALIZE_MEM_LIMIT=$FINALIZE_MEM_LIMIT
-LOG_FILE=$LOG_FILE
-EOF_MANIFEST
+###############################################################################
+# Processing
+###############################################################################
 
 run_duplicate_counts
 run_consolidate_duplicate_counts
@@ -645,6 +602,24 @@ run_domains
 run_merge
 run_finalize
 
-log "TriNetX deduplication completed successfully"
+###############################################################################
+# Final output placement
+###############################################################################
+
+[[ -s "$WORK_DB_FILE" ]] || { log "Expected staged database was not produced: $WORK_DB_FILE"; exit 1; }
+"$DUCKDB_BIN" "$WORK_DB_FILE" -c "CHECKPOINT;" </dev/null >>"$LOG_FILE" 2>&1
+[[ ! -e "$WORK_DB_FILE.wal" ]] || { log "Staged database WAL remains after checkpoint: $WORK_DB_FILE.wal"; exit 1; }
 log_validation_metrics
-cleanup_success
+mv -f "$WORK_DB_FILE" "$DB_FILE"
+rm -f "$DB_FILE.wal"
+
+###############################################################################
+# Final logging
+###############################################################################
+
+END_EPOCH="$(date +%s)"
+log "TriNetX deduplication completed successfully"
+log "End: $(date --iso-8601=seconds)"
+log "Elapsed seconds: $((END_EPOCH - START_EPOCH))"
+log "Final output: $DB_FILE (bytes=$(file_bytes "$DB_FILE"))"
+

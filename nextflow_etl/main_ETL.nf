@@ -2,6 +2,37 @@
 
 nextflow.enable.dsl = 2
 
+// Declare dependent defaults after Nextflow has loaded user parameter overrides.
+params.dedup_csv_dir = "${params.output_root}/dedup"
+params.formatted_dir = "${params.output_root}/formatted"
+params.omop_dir = "${params.output_root}/OMOP"
+params.dqd_output_dir = "${params.omop_dir}/DQD"
+params.logs_dir = "${params.output_root}/logs"
+params.nextflow_dir = "${params.output_root}/nextflow"
+params.state_dir = "${params.nextflow_dir}/state"
+params.nextflow_work_dir = "${params.nextflow_dir}/work"
+params.nextflow_cache_dir = "${params.nextflow_dir}/.nextflow"
+params.nextflow_logs_dir = "${params.nextflow_dir}/logs"
+params.temp_dir = "${params.output_root}/tmp"
+
+// Resolve directory strings without reading or creating their contents.
+def resolveDirectoryPaths(settings, callerDir) {
+    def names = [
+        'project_dir', 'etl_dir', 'sql_dir', 'r_dir', 'vocab_dir', 'raw_dir',
+        'output_root', 'dedup_csv_dir', 'formatted_dir', 'omop_dir',
+        'dqd_output_dir', 'logs_dir', 'nextflow_dir', 'state_dir',
+        'nextflow_work_dir', 'nextflow_cache_dir', 'nextflow_logs_dir', 'temp_dir'
+    ]
+    def base = java.nio.file.Paths.get(callerDir.toString())
+    names.collectEntries { name ->
+        def value = settings[name]
+        if (value == null || value.toString().trim() in ['', 'true', 'false']) {
+            throw new IllegalArgumentException("--${name} requires a directory path")
+        }
+        [(name): base.resolve(value.toString()).normalize().toString()]
+    }
+}
+
 def validModes() {
     ['plan', 'execute', 'accept']
 }
@@ -29,20 +60,67 @@ def splitListParam(value) {
         .findAll { item -> item }
 }
 
-def stateArgs() {
-    return [
-        "--project-dir \"${params.project_dir}\"",
-        "--state-dir \"${params.state_dir}\"",
-        "--logs-dir \"${params.nextflow_logs_dir}\"",
-        "--wrapper-logs-dir \"${params.logs_dir}\"",
-        "--etl-dir \"${params.etl_dir}\"",
-        "--raw-dir \"${params.raw_dir}\"",
-        "--dedup-csv-dir \"${params.dedup_csv_dir}\"",
-        "--formatted-dir \"${params.formatted_dir}\"",
-        "--omop-dir \"${params.omop_dir}\"",
-        "--vocab-dir \"${params.vocab_dir}\"",
-        "--duckdb-bin \"${params.duckdb_bin}\""
-    ].join(' ')
+def shellQuote(value) {
+    "'" + value.toString().replace("'", "'\"'\"'") + "'"
+}
+
+def stateArgs(paths) {
+    def options = paths.collectEntries { name, value ->
+        def option = [logs_dir: 'wrapper-logs-dir', nextflow_logs_dir: 'logs-dir']
+            .get(name, name.replace('_', '-'))
+        [(option): value]
+    }
+    options['duckdb-bin'] = params.duckdb_bin
+    options.collect { name, value -> "--${name} ${shellQuote(value)}" }.join(' ')
+}
+
+// Resolve existing ancestors too, so symlink aliases cannot bypass conflict checks.
+def canonicalDirectory(value) {
+    def path = java.nio.file.Paths.get(value)
+    if (java.nio.file.Files.exists(path)) return path.toRealPath()
+    def parent = path.getParent()
+    parent == null ? path : canonicalDirectory(parent.toString()).resolve(path.getFileName())
+}
+
+def validateDirectories(paths) {
+    // Nextflow embeds its work path in generated shell scripts.
+    if (['$', '`', '"', '\\', '\n', '\r'].any { paths.nextflow_work_dir.contains(it) }) {
+        throw new IllegalArgumentException('Unsupported shell character in --nextflow_work_dir; set --nextflow_dir to a plain directory path')
+    }
+    def resolved = paths.collectEntries { name, value -> [(name): canonicalDirectory(value)] }
+    def sources = ['raw_dir', 'vocab_dir', 'etl_dir', 'sql_dir', 'r_dir']
+    def destinations = paths.keySet().findAll { !sources.contains(it) && it != 'project_dir' }
+    destinations.each { name ->
+        def path = resolved[name]
+        sources.each { source ->
+            if (path.startsWith(resolved[source]) || resolved[source].startsWith(path)) {
+                throw new IllegalArgumentException("--${name} overlaps --${source}")
+            }
+        }
+        if (java.nio.file.Files.exists(path) && !java.nio.file.Files.isDirectory(path)) {
+            throw new IllegalArgumentException("--${name} is not a directory: ${paths[name]}")
+        }
+        destinations.findAll { it != name }.each { other ->
+            def allowedChild = name == 'output_root' ||
+                (name == 'omop_dir' && other == 'dqd_output_dir') ||
+                (name == 'nextflow_dir' && other in ['state_dir', 'nextflow_work_dir', 'nextflow_cache_dir', 'nextflow_logs_dir'])
+            if (resolved[other].startsWith(path) && (resolved[other] == path || !allowedChild)) {
+                throw new IllegalArgumentException("--${name} conflicts with --${other}")
+            }
+        }
+    }
+    resolved.each { name, path -> paths[name] = path.toString() }
+    if (params.mode.toString() == 'execute') {
+        def required = ['raw_dir', 'etl_dir']
+        if (shouldRunStep('FORMAT_TRINETX')) required.add('sql_dir')
+        if (shouldRunStep('BUILD_CDM')) required.add('vocab_dir')
+        if (shouldRunStep('OMOP_DQD')) required.add('r_dir')
+        required.each { name ->
+            if (!java.nio.file.Files.isDirectory(resolved[name]) || !java.nio.file.Files.isReadable(resolved[name])) {
+                throw new IllegalArgumentException("Missing or unreadable --${name}: ${paths[name]}")
+            }
+        }
+    }
 }
 
 def validateParams() {
@@ -97,14 +175,17 @@ process PLAN_STATE {
     debug true
     cache false
 
+    input:
+    val paths
+
     output:
     path 'plan.complete'
 
     script:
     """
-    mkdir -p "${params.state_dir}" "${params.nextflow_logs_dir}"
+    mkdir -p ${shellQuote(paths.state_dir)} ${shellQuote(paths.nextflow_logs_dir)}
 
-    "${params.project_dir}/bin/etl_state_check.sh" plan ${stateArgs()}
+    ${shellQuote(paths.project_dir + '/bin/etl_state_check.sh')} plan ${stateArgs(paths)}
 
     touch plan.complete
     """
@@ -115,17 +196,20 @@ process ACCEPT_STATE {
     debug true
     cache false
 
+    input:
+    val paths
+
     output:
     path 'accept.complete'
 
     script:
     """
-    mkdir -p "${params.state_dir}" "${params.nextflow_logs_dir}"
+    mkdir -p ${shellQuote(paths.state_dir)} ${shellQuote(paths.nextflow_logs_dir)}
 
-    "${params.project_dir}/bin/etl_state_check.sh" accept \\
-        ${stateArgs()} \\
-        --steps "${params.steps}" \\
-        --reason "${params.reason}"
+    ${shellQuote(paths.project_dir + '/bin/etl_state_check.sh')} accept \\
+        ${stateArgs(paths)} \\
+        --steps ${shellQuote(params.steps)} \\
+        --reason ${shellQuote(params.reason)}
 
     touch accept.complete
     """
@@ -135,6 +219,9 @@ process RAW_DEDUP {
     tag 'RAW_DEDUP'
     cache false
 
+    input:
+    val paths
+
     output:
     path 'raw_dedup.complete'
 
@@ -143,28 +230,29 @@ process RAW_DEDUP {
 
     script:
     """
-    mkdir -p "${params.state_dir}" "${params.nextflow_logs_dir}"
+    mkdir -p ${shellQuote(paths.state_dir)} ${shellQuote(paths.nextflow_logs_dir)}
 
     set +e
-    "${params.project_dir}/bin/etl_state_check.sh" should-run RAW_DEDUP ${stateArgs()}
+    ${shellQuote(paths.project_dir + '/bin/etl_state_check.sh')} should-run RAW_DEDUP ${stateArgs(paths)}
     state_rc=\$?
     set -e
 
     if [[ "\$state_rc" -eq 0 ]]; then
         set +e
-        RAW_DIR="${params.raw_dir}" \\
-        OUT_DIR="${params.dedup_csv_dir}" \\
-        LOG_DIR="${params.logs_dir}" \\
-        bash "${params.etl_dir}/dedup_trinetx.sh"
+        RAW_DIR=${shellQuote(paths.raw_dir)} \\
+        OUT_DIR=${shellQuote(paths.dedup_csv_dir)} \\
+        LOG_DIR=${shellQuote(paths.logs_dir)} \\
+        TEMP_BASE=${shellQuote(paths.temp_dir)} \\
+        bash ${shellQuote(paths.etl_dir + '/dedup_trinetx.sh')}
         step_rc=\$?
         set -e
 
         if [[ "\$step_rc" -ne 0 ]]; then
-            "${params.project_dir}/bin/etl_state_check.sh" mark-failed RAW_DEDUP ${stateArgs()} --exit-status "\$step_rc" --reason "wrapper failed with exit status \$step_rc"
+            ${shellQuote(paths.project_dir + '/bin/etl_state_check.sh')} mark-failed RAW_DEDUP ${stateArgs(paths)} --exit-status "\$step_rc" --reason "wrapper failed with exit status \$step_rc"
             exit "\$step_rc"
         fi
 
-        "${params.project_dir}/bin/etl_state_check.sh" mark-done RAW_DEDUP ${stateArgs()}
+        ${shellQuote(paths.project_dir + '/bin/etl_state_check.sh')} mark-done RAW_DEDUP ${stateArgs(paths)}
     elif [[ "\$state_rc" -eq 10 ]]; then
         echo "RAW_DEDUP fresh or accepted; wrapper not run."
     else
@@ -181,6 +269,7 @@ process FORMAT_TRINETX {
     cache false
 
     input:
+    val paths
     path upstream_marker
 
     output:
@@ -191,28 +280,31 @@ process FORMAT_TRINETX {
 
     script:
     """
-    mkdir -p "${params.state_dir}" "${params.nextflow_logs_dir}"
+    mkdir -p ${shellQuote(paths.state_dir)} ${shellQuote(paths.nextflow_logs_dir)}
 
     set +e
-    "${params.project_dir}/bin/etl_state_check.sh" should-run FORMAT_TRINETX ${stateArgs()}
+    ${shellQuote(paths.project_dir + '/bin/etl_state_check.sh')} should-run FORMAT_TRINETX ${stateArgs(paths)}
     state_rc=\$?
     set -e
 
     if [[ "\$state_rc" -eq 0 ]]; then
         set +e
-        IN_DIR="${params.dedup_csv_dir}" \\
-        OUT_DIR="${params.formatted_dir}" \\
-        LOG_DIR="${params.logs_dir}" \\
-        bash "${params.etl_dir}/run_format_trinetx.sh"
+        IN_DIR=${shellQuote(paths.dedup_csv_dir)} \\
+        OUT_DIR=${shellQuote(paths.formatted_dir)} \\
+        LOG_DIR=${shellQuote(paths.logs_dir)} \\
+        TEMP_BASE=${shellQuote(paths.temp_dir)} \\
+        DUCKDB_BIN=${shellQuote(params.duckdb_bin)} \\
+        SQL_FILE=${shellQuote(paths.sql_dir + '/format_trinetx.sql')} \\
+        bash ${shellQuote(paths.etl_dir + '/run_format_trinetx.sh')}
         step_rc=\$?
         set -e
 
         if [[ "\$step_rc" -ne 0 ]]; then
-            "${params.project_dir}/bin/etl_state_check.sh" mark-failed FORMAT_TRINETX ${stateArgs()} --exit-status "\$step_rc" --reason "wrapper failed with exit status \$step_rc"
+            ${shellQuote(paths.project_dir + '/bin/etl_state_check.sh')} mark-failed FORMAT_TRINETX ${stateArgs(paths)} --exit-status "\$step_rc" --reason "wrapper failed with exit status \$step_rc"
             exit "\$step_rc"
         fi
 
-        "${params.project_dir}/bin/etl_state_check.sh" mark-done FORMAT_TRINETX ${stateArgs()}
+        ${shellQuote(paths.project_dir + '/bin/etl_state_check.sh')} mark-done FORMAT_TRINETX ${stateArgs(paths)}
     elif [[ "\$state_rc" -eq 10 ]]; then
         echo "FORMAT_TRINETX fresh or accepted; wrapper not run."
     else
@@ -229,6 +321,7 @@ process DUPLICATE_CHECK {
     cache false
 
     input:
+    val paths
     path upstream_marker
 
     output:
@@ -239,28 +332,30 @@ process DUPLICATE_CHECK {
 
     script:
     """
-    mkdir -p "${params.state_dir}" "${params.nextflow_logs_dir}"
+    mkdir -p ${shellQuote(paths.state_dir)} ${shellQuote(paths.nextflow_logs_dir)}
 
     set +e
-    "${params.project_dir}/bin/etl_state_check.sh" should-run DUPLICATE_CHECK ${stateArgs()}
+    ${shellQuote(paths.project_dir + '/bin/etl_state_check.sh')} should-run DUPLICATE_CHECK ${stateArgs(paths)}
     state_rc=\$?
     set -e
 
     if [[ "\$state_rc" -eq 0 ]]; then
         set +e
-        TNX_DIR="${params.formatted_dir}" \\
-        LOG_DIR="${params.logs_dir}" \\
-        DUCKDB_BIN="${params.duckdb_bin}" \\
-        bash "${params.etl_dir}/run_trinetx_duplicate_check.sh"
+        TNX_DIR=${shellQuote(paths.formatted_dir)} \\
+        LOG_DIR=${shellQuote(paths.logs_dir)} \\
+        TEMP_BASE=${shellQuote(paths.temp_dir)} \\
+        DUCKDB_BIN=${shellQuote(params.duckdb_bin)} \\
+        SQL_FILE=${shellQuote(paths.sql_dir + '/trinetx_duplicate_check.sql')} \\
+        bash ${shellQuote(paths.etl_dir + '/run_trinetx_duplicate_check.sh')}
         step_rc=\$?
         set -e
 
         if [[ "\$step_rc" -ne 0 ]]; then
-            "${params.project_dir}/bin/etl_state_check.sh" mark-failed DUPLICATE_CHECK ${stateArgs()} --exit-status "\$step_rc" --reason "wrapper failed with exit status \$step_rc"
+            ${shellQuote(paths.project_dir + '/bin/etl_state_check.sh')} mark-failed DUPLICATE_CHECK ${stateArgs(paths)} --exit-status "\$step_rc" --reason "wrapper failed with exit status \$step_rc"
             exit "\$step_rc"
         fi
 
-        "${params.project_dir}/bin/etl_state_check.sh" mark-done DUPLICATE_CHECK ${stateArgs()}
+        ${shellQuote(paths.project_dir + '/bin/etl_state_check.sh')} mark-done DUPLICATE_CHECK ${stateArgs(paths)}
     elif [[ "\$state_rc" -eq 10 ]]; then
         echo "DUPLICATE_CHECK fresh or accepted; wrapper not run."
     else
@@ -277,6 +372,7 @@ process DEDUPLICATION {
     cache false
 
     input:
+    val paths
     path upstream_marker
 
     output:
@@ -287,28 +383,30 @@ process DEDUPLICATION {
 
     script:
     """
-    mkdir -p "${params.state_dir}" "${params.nextflow_logs_dir}"
+    mkdir -p ${shellQuote(paths.state_dir)} ${shellQuote(paths.nextflow_logs_dir)}
 
     set +e
-    "${params.project_dir}/bin/etl_state_check.sh" should-run DEDUPLICATION ${stateArgs()}
+    ${shellQuote(paths.project_dir + '/bin/etl_state_check.sh')} should-run DEDUPLICATION ${stateArgs(paths)}
     state_rc=\$?
     set -e
 
     if [[ "\$state_rc" -eq 0 ]]; then
         set +e
-        TNX_DIR="${params.formatted_dir}" \\
-        LOG_DIR="${params.logs_dir}" \\
-        DUCKDB_BIN="${params.duckdb_bin}" \\
-        bash "${params.etl_dir}/run_trinetx_deduplication.sh"
+        TNX_DIR=${shellQuote(paths.formatted_dir)} \\
+        LOG_DIR=${shellQuote(paths.logs_dir)} \\
+        TEMP_BASE=${shellQuote(paths.temp_dir)} \\
+        DUCKDB_BIN=${shellQuote(params.duckdb_bin)} \\
+        SQL_FILE=${shellQuote(paths.sql_dir + '/trinetx_deduplication.sql')} \\
+        bash ${shellQuote(paths.etl_dir + '/run_trinetx_deduplication.sh')}
         step_rc=\$?
         set -e
 
         if [[ "\$step_rc" -ne 0 ]]; then
-            "${params.project_dir}/bin/etl_state_check.sh" mark-failed DEDUPLICATION ${stateArgs()} --exit-status "\$step_rc" --reason "wrapper failed with exit status \$step_rc"
+            ${shellQuote(paths.project_dir + '/bin/etl_state_check.sh')} mark-failed DEDUPLICATION ${stateArgs(paths)} --exit-status "\$step_rc" --reason "wrapper failed with exit status \$step_rc"
             exit "\$step_rc"
         fi
 
-        "${params.project_dir}/bin/etl_state_check.sh" mark-done DEDUPLICATION ${stateArgs()}
+        ${shellQuote(paths.project_dir + '/bin/etl_state_check.sh')} mark-done DEDUPLICATION ${stateArgs(paths)}
     elif [[ "\$state_rc" -eq 10 ]]; then
         echo "DEDUPLICATION fresh or accepted; wrapper not run."
     else
@@ -325,6 +423,7 @@ process BUILD_CDM {
     cache false
 
     input:
+    val paths
     path upstream_marker
 
     output:
@@ -335,30 +434,32 @@ process BUILD_CDM {
 
     script:
     """
-    mkdir -p "${params.state_dir}" "${params.nextflow_logs_dir}"
+    mkdir -p ${shellQuote(paths.state_dir)} ${shellQuote(paths.nextflow_logs_dir)}
 
     set +e
-    "${params.project_dir}/bin/etl_state_check.sh" should-run BUILD_CDM ${stateArgs()}
+    ${shellQuote(paths.project_dir + '/bin/etl_state_check.sh')} should-run BUILD_CDM ${stateArgs(paths)}
     state_rc=\$?
     set -e
 
     if [[ "\$state_rc" -eq 0 ]]; then
         set +e
-        TNX_DIR="${params.formatted_dir}" \\
-        OUT_DIR="${params.omop_dir}" \\
-        VOCAB_DIR="${params.vocab_dir}" \\
-        LOG_DIR="${params.logs_dir}" \\
-        DUCKDB_BIN="${params.duckdb_bin}" \\
-        bash "${params.etl_dir}/run_build_cdm.sh"
+        TNX_DIR=${shellQuote(paths.formatted_dir)} \\
+        OUT_DIR=${shellQuote(paths.omop_dir)} \\
+        VOCAB_DIR=${shellQuote(paths.vocab_dir)} \\
+        LOG_DIR=${shellQuote(paths.logs_dir)} \\
+        TEMP_BASE=${shellQuote(paths.temp_dir)} \\
+        DUCKDB_BIN=${shellQuote(params.duckdb_bin)} \\
+        SQL_FILE=${shellQuote(paths.sql_dir + '/build_cdm.sql')} \\
+        bash ${shellQuote(paths.etl_dir + '/run_build_cdm.sh')}
         step_rc=\$?
         set -e
 
         if [[ "\$step_rc" -ne 0 ]]; then
-            "${params.project_dir}/bin/etl_state_check.sh" mark-failed BUILD_CDM ${stateArgs()} --exit-status "\$step_rc" --reason "wrapper failed with exit status \$step_rc"
+            ${shellQuote(paths.project_dir + '/bin/etl_state_check.sh')} mark-failed BUILD_CDM ${stateArgs(paths)} --exit-status "\$step_rc" --reason "wrapper failed with exit status \$step_rc"
             exit "\$step_rc"
         fi
 
-        "${params.project_dir}/bin/etl_state_check.sh" mark-done BUILD_CDM ${stateArgs()}
+        ${shellQuote(paths.project_dir + '/bin/etl_state_check.sh')} mark-done BUILD_CDM ${stateArgs(paths)}
     elif [[ "\$state_rc" -eq 10 ]]; then
         echo "BUILD_CDM fresh or accepted; wrapper not run."
     else
@@ -375,6 +476,7 @@ process FINAL_OMOP_BUILD {
     cache false
 
     input:
+    val paths
     path upstream_marker
 
     output:
@@ -385,33 +487,32 @@ process FINAL_OMOP_BUILD {
 
     script:
     """
-    mkdir -p "${params.state_dir}" "${params.nextflow_logs_dir}"
+    mkdir -p ${shellQuote(paths.state_dir)} ${shellQuote(paths.nextflow_logs_dir)}
 
     set +e
-    "${params.project_dir}/bin/etl_state_check.sh" should-run FINAL_OMOP_BUILD ${stateArgs()}
+    ${shellQuote(paths.project_dir + '/bin/etl_state_check.sh')} should-run FINAL_OMOP_BUILD ${stateArgs(paths)}
     state_rc=\$?
     set -e
 
     if [[ "\$state_rc" -eq 0 ]]; then
         set +e
-        ROOT_DIR="${params.root_dir}" \\
-        RAW_DIR="${params.raw_dir}" \\
-        OMOP_DIR="${params.omop_dir}" \\
-        VOCAB_DIR="${params.vocab_dir}" \\
-        LOG_DIR="${params.logs_dir}" \\
-        DUCKDB_BIN="${params.duckdb_bin}" \\
-        OVERWRITE_FINAL=1 \\
-        BACKUP_EXISTING=1 \\
-        bash "${params.etl_dir}/run_final_omop_build.sh"
+        RAW_DIR=${shellQuote(paths.raw_dir)} \\
+        OMOP_DIR=${shellQuote(paths.omop_dir)} \\
+        VOCAB_DIR=${shellQuote(paths.vocab_dir)} \\
+        LOG_DIR=${shellQuote(paths.logs_dir)} \\
+        TEMP_BASE=${shellQuote(paths.temp_dir)} \\
+        DUCKDB_BIN=${shellQuote(params.duckdb_bin)} \\
+        SQL_FILE=${shellQuote(paths.sql_dir + '/final_omop_build.sql')} \\
+        bash ${shellQuote(paths.etl_dir + '/run_final_omop_build.sh')}
         step_rc=\$?
         set -e
 
         if [[ "\$step_rc" -ne 0 ]]; then
-            "${params.project_dir}/bin/etl_state_check.sh" mark-failed FINAL_OMOP_BUILD ${stateArgs()} --exit-status "\$step_rc" --reason "wrapper failed with exit status \$step_rc"
+            ${shellQuote(paths.project_dir + '/bin/etl_state_check.sh')} mark-failed FINAL_OMOP_BUILD ${stateArgs(paths)} --exit-status "\$step_rc" --reason "wrapper failed with exit status \$step_rc"
             exit "\$step_rc"
         fi
 
-        "${params.project_dir}/bin/etl_state_check.sh" mark-done FINAL_OMOP_BUILD ${stateArgs()}
+        ${shellQuote(paths.project_dir + '/bin/etl_state_check.sh')} mark-done FINAL_OMOP_BUILD ${stateArgs(paths)}
     elif [[ "\$state_rc" -eq 10 ]]; then
         echo "FINAL_OMOP_BUILD fresh or accepted; wrapper not run."
     else
@@ -428,6 +529,7 @@ process OMOP_DQD {
     cache false
 
     input:
+    val paths
     path upstream_marker
 
     output:
@@ -438,28 +540,30 @@ process OMOP_DQD {
 
     script:
     """
-    mkdir -p "${params.state_dir}" "${params.nextflow_logs_dir}"
+    mkdir -p ${shellQuote(paths.state_dir)} ${shellQuote(paths.nextflow_logs_dir)}
 
     set +e
-    "${params.project_dir}/bin/etl_state_check.sh" should-run OMOP_DQD ${stateArgs()}
+    ${shellQuote(paths.project_dir + '/bin/etl_state_check.sh')} should-run OMOP_DQD ${stateArgs(paths)}
     state_rc=\$?
     set -e
 
     if [[ "\$state_rc" -eq 0 ]]; then
         set +e
-        ROOT_DIR="${params.root_dir}" \\
-        OMOP_DIR="${params.omop_dir}" \\
-        LOG_DIR="${params.logs_dir}" \\
-        bash "${params.etl_dir}/run_omop_data_quality_check.sh"
+        OMOP_DIR=${shellQuote(paths.omop_dir)} \\
+        LOG_DIR=${shellQuote(paths.logs_dir)} \\
+        TEMP_BASE=${shellQuote(paths.temp_dir)} \\
+        DQD_OUTPUT_DIR=${shellQuote(paths.dqd_output_dir)} \\
+        R_SCRIPT=${shellQuote(paths.r_dir + '/omop_data_quality_check.R')} \\
+        bash ${shellQuote(paths.etl_dir + '/run_omop_data_quality_check.sh')}
         step_rc=\$?
         set -e
 
         if [[ "\$step_rc" -ne 0 ]]; then
-            "${params.project_dir}/bin/etl_state_check.sh" mark-failed OMOP_DQD ${stateArgs()} --exit-status "\$step_rc" --reason "wrapper failed with exit status \$step_rc"
+            ${shellQuote(paths.project_dir + '/bin/etl_state_check.sh')} mark-failed OMOP_DQD ${stateArgs(paths)} --exit-status "\$step_rc" --reason "wrapper failed with exit status \$step_rc"
             exit "\$step_rc"
         fi
 
-        "${params.project_dir}/bin/etl_state_check.sh" mark-done OMOP_DQD ${stateArgs()}
+        ${shellQuote(paths.project_dir + '/bin/etl_state_check.sh')} mark-done OMOP_DQD ${stateArgs(paths)}
     elif [[ "\$state_rc" -eq 10 ]]; then
         echo "OMOP_DQD fresh or accepted; wrapper not run."
     else
@@ -472,19 +576,30 @@ process OMOP_DQD {
 }
 
 workflow {
+    def paths = resolveDirectoryPaths(params, launchDir)
     validateParams()
+    validateDirectories(paths)
 
-    if (params.mode.toString() == 'plan') {
-        PLAN_STATE()
+    // The launcher resolves native engine paths before starting the actual run.
+    def pathReport = System.getenv('ETL_RESOLVE_PATHS')
+    if (pathReport) {
+        new File(pathReport).withWriter('UTF-8') { writer ->
+            [paths.nextflow_work_dir, paths.nextflow_cache_dir, paths.nextflow_logs_dir].each { path ->
+                writer.write(path)
+                writer.write(0)
+            }
+        }
+    } else if (params.mode.toString() == 'plan') {
+        PLAN_STATE(paths)
     } else if (params.mode.toString() == 'accept') {
-        ACCEPT_STATE()
+        ACCEPT_STATE(paths)
     } else if (params.mode.toString() == 'execute') {
-        raw_dedup_done = RAW_DEDUP()
-        format_done = FORMAT_TRINETX(raw_dedup_done)
-        duplicate_check_done = DUPLICATE_CHECK(format_done)
-        deduplication_done = DEDUPLICATION(duplicate_check_done)
-        build_cdm_done = BUILD_CDM(deduplication_done)
-        final_omop_done = FINAL_OMOP_BUILD(build_cdm_done)
-        OMOP_DQD(final_omop_done)
+        raw_dedup_done = RAW_DEDUP(paths)
+        format_done = FORMAT_TRINETX(paths, raw_dedup_done)
+        duplicate_check_done = DUPLICATE_CHECK(paths, format_done)
+        deduplication_done = DEDUPLICATION(paths, duplicate_check_done)
+        build_cdm_done = BUILD_CDM(paths, deduplication_done)
+        final_omop_done = FINAL_OMOP_BUILD(paths, build_cdm_done)
+        OMOP_DQD(paths, final_omop_done)
     }
 }

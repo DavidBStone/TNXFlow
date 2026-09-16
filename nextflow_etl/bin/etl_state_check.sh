@@ -33,17 +33,26 @@ case "$COMMAND" in
   *) usage ;;
 esac
 
-PROJECT_DIR="/mnt/dev/sda1/ETL_scripts/nextflow_etl"
-STATE_DIR="$PROJECT_DIR/nextflow_state"
-LOGS_DIR="$PROJECT_DIR/nextflow_logs"
-ETL_DIR="/mnt/dev/sda1/ETL_scripts"
-WRAPPER_LOGS_DIR="$ETL_DIR/logs"
-RAW_DIR="/mnt/dev/sda1/Trinetx_2025"
-DEDUP_CSV_DIR="/mnt/dev/sda1/Trinetx_2025_dedup26"
-FORMATTED_DIR="/mnt/dev/sda1/Trinetx_2025_formatted"
-OMOP_DIR="/mnt/dev/sda1/OMOP"
-VOCAB_DIR="/mnt/dev/sda1/OMOP/omop_vocab/vocab"
-DUCKDB_BIN="/home/davidbstone_admin/.duckdb/cli/1.4.4/duckdb"
+# All runtime paths come from the resolved Nextflow configuration.
+PROJECT_DIR=""
+STATE_DIR=""
+LOGS_DIR=""
+ETL_DIR=""
+SQL_DIR=""
+R_DIR=""
+WRAPPER_LOGS_DIR=""
+RAW_DIR=""
+DEDUP_CSV_DIR=""
+FORMATTED_DIR=""
+OMOP_DIR=""
+VOCAB_DIR=""
+DQD_OUTPUT_DIR=""
+TEMP_DIR=""
+OUTPUT_ROOT=""
+NEXTFLOW_DIR=""
+NEXTFLOW_WORK_DIR=""
+NEXTFLOW_CACHE_DIR=""
+DUCKDB_BIN=""
 STEPS_ARG=""
 REASON_ARG=""
 EXIT_STATUS_ARG=""
@@ -56,11 +65,19 @@ while [[ $# -gt 0 ]]; do
     --logs-dir) LOGS_DIR="$2"; shift 2 ;;
     --wrapper-logs-dir) WRAPPER_LOGS_DIR="$2"; shift 2 ;;
     --etl-dir) ETL_DIR="$2"; shift 2 ;;
+    --sql-dir) SQL_DIR="$2"; shift 2 ;;
+    --r-dir) R_DIR="$2"; shift 2 ;;
     --raw-dir) RAW_DIR="$2"; shift 2 ;;
     --dedup-csv-dir) DEDUP_CSV_DIR="$2"; shift 2 ;;
     --formatted-dir) FORMATTED_DIR="$2"; shift 2 ;;
     --omop-dir) OMOP_DIR="$2"; shift 2 ;;
     --vocab-dir) VOCAB_DIR="$2"; shift 2 ;;
+    --dqd-output-dir) DQD_OUTPUT_DIR="$2"; shift 2 ;;
+    --temp-dir) TEMP_DIR="$2"; shift 2 ;;
+    --output-root) OUTPUT_ROOT="$2"; shift 2 ;;
+    --nextflow-dir) NEXTFLOW_DIR="$2"; shift 2 ;;
+    --nextflow-work-dir) NEXTFLOW_WORK_DIR="$2"; shift 2 ;;
+    --nextflow-cache-dir) NEXTFLOW_CACHE_DIR="$2"; shift 2 ;;
     --duckdb-bin) DUCKDB_BIN="$2"; shift 2 ;;
     --steps) STEPS_ARG="$2"; shift 2 ;;
     --reason) REASON_ARG="$2"; shift 2 ;;
@@ -70,7 +87,27 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
+for name in PROJECT_DIR STATE_DIR LOGS_DIR ETL_DIR SQL_DIR R_DIR WRAPPER_LOGS_DIR RAW_DIR DEDUP_CSV_DIR FORMATTED_DIR OMOP_DIR VOCAB_DIR DQD_OUTPUT_DIR TEMP_DIR OUTPUT_ROOT NEXTFLOW_DIR NEXTFLOW_WORK_DIR NEXTFLOW_CACHE_DIR DUCKDB_BIN; do
+  [[ -n "${!name}" ]] || { echo "Missing required setting: $name" >&2; exit 2; }
+done
+
+# Snapshot files are private to this helper invocation and always cleaned up.
+mkdir -p "$TEMP_DIR"
+SNAPSHOT_DIR="$(mktemp -d "$TEMP_DIR/state_XXXXXXXX")"
+cleanup() {
+  local status=$?
+  trap - EXIT INT TERM HUP
+  rm -rf -- "$SNAPSHOT_DIR" || true
+  exit "$status"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
+export TMPDIR="$SNAPSHOT_DIR"
+
 STEPS=(RAW_DEDUP FORMAT_TRINETX DUPLICATE_CHECK DEDUPLICATION BUILD_CDM FINAL_OMOP_BUILD OMOP_DQD)
+VOCAB_FILES=(CONCEPT.csv CONCEPT_CPT4.csv CONCEPT_ANCESTOR.csv CONCEPT_CLASS.csv CONCEPT_RELATIONSHIP.csv CONCEPT_SYNONYM.csv DOMAIN.csv DRUG_STRENGTH.csv RELATIONSHIP.csv VOCABULARY.csv)
 META_FILES=(patient_cohort.csv readme.txt cohort_details.csv dataset_details.csv manifest.csv)
 FORMATTED_TABLES=(
   chemo_lines diagnosis encounter genomic lab_result medication_drug
@@ -207,13 +244,32 @@ raw_metadata_files() {
 code_deps() {
   case "$1" in
     RAW_DEDUP) printf '%s\n' "$ETL_DIR/dedup_trinetx.sh" ;;
-    FORMAT_TRINETX) printf '%s\n' "$ETL_DIR/run_format_trinetx.sh" "$ETL_DIR/format_trinetx.sql" ;;
-    DUPLICATE_CHECK) printf '%s\n' "$ETL_DIR/run_trinetx_duplicate_check.sh" "$ETL_DIR/trinetx_duplicate_check.sql" ;;
-    DEDUPLICATION) printf '%s\n' "$ETL_DIR/run_trinetx_deduplication.sh" "$ETL_DIR/trinetx_deduplication.sql" ;;
-    BUILD_CDM) printf '%s\n' "$ETL_DIR/run_build_cdm.sh" "$ETL_DIR/build_cdm.sql" ;;
-    FINAL_OMOP_BUILD) printf '%s\n' "$ETL_DIR/run_final_omop_build.sh" "$ETL_DIR/final_omop_build.sql" ;;
-    OMOP_DQD) printf '%s\n' "$ETL_DIR/run_omop_data_quality_check.sh" "$ETL_DIR/omop_data_quality_check.R" ;;
+    FORMAT_TRINETX) printf '%s\n' "$ETL_DIR/run_format_trinetx.sh" "$SQL_DIR/format_trinetx.sql" ;;
+    DUPLICATE_CHECK) printf '%s\n' "$ETL_DIR/run_trinetx_duplicate_check.sh" "$SQL_DIR/trinetx_duplicate_check.sql" ;;
+    DEDUPLICATION) printf '%s\n' "$ETL_DIR/run_trinetx_deduplication.sh" "$SQL_DIR/trinetx_deduplication.sql" ;;
+    BUILD_CDM) printf '%s\n' "$ETL_DIR/run_build_cdm.sh" "$SQL_DIR/build_cdm.sql" ;;
+    FINAL_OMOP_BUILD) printf '%s\n' "$ETL_DIR/run_final_omop_build.sh" "$SQL_DIR/final_omop_build.sql" ;;
+    OMOP_DQD) printf '%s\n' "$ETL_DIR/run_omop_data_quality_check.sh" "$R_DIR/omop_data_quality_check.R" ;;
   esac
+}
+
+configuration_key() {
+  local names name
+  case "$1" in
+    RAW_DEDUP) names=(ETL_DIR RAW_DIR DEDUP_CSV_DIR) ;;
+    FORMAT_TRINETX) names=(ETL_DIR SQL_DIR DEDUP_CSV_DIR FORMATTED_DIR DUCKDB_BIN) ;;
+    DUPLICATE_CHECK|DEDUPLICATION) names=(ETL_DIR SQL_DIR FORMATTED_DIR DUCKDB_BIN) ;;
+    BUILD_CDM) names=(ETL_DIR SQL_DIR FORMATTED_DIR VOCAB_DIR OMOP_DIR DUCKDB_BIN) ;;
+    FINAL_OMOP_BUILD) names=(ETL_DIR SQL_DIR RAW_DIR VOCAB_DIR OMOP_DIR DUCKDB_BIN) ;;
+    OMOP_DQD) names=(ETL_DIR R_DIR OMOP_DIR DQD_OUTPUT_DIR) ;;
+  esac
+  for name in "${names[@]}"; do
+    printf '%s\0%s\0' "$name" "${!name}"
+  done | sha256sum | cut -d ' ' -f 1
+}
+
+configuration_current() {
+  [[ "$(sentinel_value "$1" configuration_key || true)" == "$(configuration_key "$2")" ]]
 }
 
 normalize_code_mtimes() {
@@ -293,11 +349,11 @@ expected_outputs() {
       ;;
     DUPLICATE_CHECK) printf '%s\n' "$FORMATTED_DIR/trinetx_duplicate_check.duckdb" ;;
     DEDUPLICATION) printf '%s\n' "$FORMATTED_DIR/deduplication.duckdb" ;;
-    BUILD_CDM) printf '%s\n' "$OMOP_DIR/cdm_build.duckdb" "$OMOP_DIR/cdm_build_summary_stats.csv" ;;
+    BUILD_CDM) printf '%s\n' "$OMOP_DIR/cdm_build.duckdb" ;;
     FINAL_OMOP_BUILD) printf '%s\n' "$OMOP_DIR/Trinetx_OMOP_final.duckdb" ;;
     OMOP_DQD)
-      [[ -d "$OMOP_DIR/DQD" ]] || return 0
-      { find "$OMOP_DIR/DQD" -maxdepth 1 -type f \( -name 'dqd_results_*.json' -o -name 'dqd_results_*.csv' \) -printf '%p\n' || true; } | sort
+      [[ -d "$DQD_OUTPUT_DIR" ]] || return 0
+      { find "$DQD_OUTPUT_DIR" -maxdepth 1 -type f \( -name 'dqd_results_*.json' -o -name 'dqd_results_*.csv' \) -printf '%p\n' || true; } | sort
       ;;
   esac
 }
@@ -350,8 +406,8 @@ count_files_matching() {
   { find "$dir" -maxdepth 1 -type f -name "$pattern" -printf '%p\n' || true; } | count_lines
 }
 
-dqd_json_count() { count_files_matching "$OMOP_DIR/DQD" 'dqd_results_*.json'; }
-dqd_csv_count() { count_files_matching "$OMOP_DIR/DQD" 'dqd_results_*.csv'; }
+dqd_json_count() { count_files_matching "$DQD_OUTPUT_DIR" 'dqd_results_*.json'; }
+dqd_csv_count() { count_files_matching "$DQD_OUTPUT_DIR" 'dqd_results_*.csv'; }
 
 dqd_outputs_present() {
   local json_count csv_count
@@ -503,29 +559,32 @@ missing_source_reason() {
       ;;
     FORMAT_TRINETX)
       [[ -d "$DEDUP_CSV_DIR" ]] || { echo "missing dedup CSV input directory: $DEDUP_CSV_DIR"; return 0; }
-      count=$(dedup_files | count_lines)
-      [[ "$count" -gt 0 ]] || { echo "no files found in dedup input directory: $DEDUP_CSV_DIR"; return 0; }
+      for name in "${FORMATTED_TABLES[@]}"; do
+        [[ -f "$DEDUP_CSV_DIR/$name.csv" ]] || { echo "missing CSV input: $DEDUP_CSV_DIR/$name.csv"; return 0; }
+      done
       ;;
-    DUPLICATE_CHECK)
+    DUPLICATE_CHECK|DEDUPLICATION)
       [[ -d "$FORMATTED_DIR" ]] || { echo "missing formatted input directory: $FORMATTED_DIR"; return 0; }
-      count=$(formatted_parquets | count_lines)
-      [[ "$count" -gt 0 ]] || { echo "no formatted parquet inputs found"; return 0; }
-      ;;
-    DEDUPLICATION)
-      [[ -d "$FORMATTED_DIR" ]] || { echo "missing formatted input directory: $FORMATTED_DIR"; return 0; }
-      [[ -f "$FORMATTED_DIR/trinetx_duplicate_check.duckdb" ]] || { echo "missing duplicate-check DB input: $FORMATTED_DIR/trinetx_duplicate_check.duckdb"; return 0; }
+      if [[ "$step" == DEDUPLICATION && ! -f "$FORMATTED_DIR/trinetx_duplicate_check.duckdb" ]]; then
+        echo "missing duplicate-check DB input: $FORMATTED_DIR/trinetx_duplicate_check.duckdb"; return 0
+      fi
+      for name in encounter lab_result vitals_signs medication_drug medication_ingredient diagnosis procedure; do
+        [[ -f "$FORMATTED_DIR/$name.parquet" ]] || { echo "missing parquet input: $FORMATTED_DIR/$name.parquet"; return 0; }
+      done
       ;;
     BUILD_CDM)
       [[ -f "$FORMATTED_DIR/deduplication.duckdb" ]] || { echo "missing deduplication DB input: $FORMATTED_DIR/deduplication.duckdb"; return 0; }
       [[ -d "$VOCAB_DIR" ]] || { echo "missing vocab directory: $VOCAB_DIR"; return 0; }
-      count=$(vocab_files | count_lines)
-      [[ "$count" -gt 0 ]] || { echo "no vocab files found in $VOCAB_DIR"; return 0; }
+      for name in "${VOCAB_FILES[@]}"; do
+        [[ -f "$VOCAB_DIR/$name" ]] || { echo "missing vocab file: $VOCAB_DIR/$name"; return 0; }
+      done
       ;;
     FINAL_OMOP_BUILD)
       [[ -f "$OMOP_DIR/cdm_build.duckdb" ]] || { echo "missing CDM build DB input: $OMOP_DIR/cdm_build.duckdb"; return 0; }
       [[ -d "$VOCAB_DIR" ]] || { echo "missing vocab directory: $VOCAB_DIR"; return 0; }
-      count=$(vocab_files | count_lines)
-      [[ "$count" -gt 0 ]] || { echo "no vocab files found in $VOCAB_DIR"; return 0; }
+      for name in CONCEPT.csv CONCEPT_CPT4.csv; do
+        [[ -f "$VOCAB_DIR/$name" ]] || { echo "missing vocab file: $VOCAB_DIR/$name"; return 0; }
+      done
       for name in "${META_FILES[@]}"; do
         [[ -f "$RAW_DIR/$name" ]] || missing+=("$name")
       done
@@ -543,6 +602,7 @@ accepted_override_current() {
   [[ -f "$file" ]] || return 1
   mode=$(sentinel_value "$file" mode || true)
   [[ "$mode" == "accept" ]] || return 1
+  configuration_current "$file" "$snapshot_step" || return 1
   previous_key=$(sentinel_text "$file" state_key || true)
   [[ "$(normalize_state_key "$previous_key")" == "$(normalize_state_key "$snapshot_state_key")" ]]
 }
@@ -604,6 +664,7 @@ base_state() {
     fi
     snapshot_status="STALE"; snapshot_reason="no sentinel found"; return
   fi
+  configuration_current "$file" "$step" || { snapshot_status="STALE"; snapshot_reason="path configuration changed or not recorded"; return; }
   previous_key=$(sentinel_text "$file" state_key || true)
   [[ "$(normalize_state_key "$previous_key")" == "$(normalize_state_key "$snapshot_state_key")" ]] || { snapshot_status="STALE"; snapshot_reason="mtime state changed"; return; }
 
@@ -633,14 +694,20 @@ compute_plan() {
 }
 
 report_plan() {
-  local ts report_file step
+  local ts report_file step name label
   compute_plan
   ts=$(date +%F_%H%M%S)
   mkdir -p "$LOGS_DIR"
   report_file="$LOGS_DIR/plan_${ts}.txt"
   {
     echo "TriNetX Nextflow ETL plan"
-    echo "Root: $(dirname "$ETL_DIR")"
+    echo "Resolved directories:"
+    for name in PROJECT_DIR STATE_DIR LOGS_DIR ETL_DIR SQL_DIR R_DIR WRAPPER_LOGS_DIR RAW_DIR DEDUP_CSV_DIR FORMATTED_DIR OMOP_DIR VOCAB_DIR DQD_OUTPUT_DIR TEMP_DIR OUTPUT_ROOT NEXTFLOW_DIR NEXTFLOW_WORK_DIR NEXTFLOW_CACHE_DIR; do
+      label="${name,,}"
+      [[ "$name" == LOGS_DIR ]] && label=nextflow_logs_dir
+      [[ "$name" == WRAPPER_LOGS_DIR ]] && label=logs_dir
+      printf '  %-24s %s\n' "$label" "${!name}"
+    done
     echo "Mode: plan"
     echo
     for step in "${STEPS[@]}"; do
@@ -683,6 +750,7 @@ write_state_file() {
     write_text_field output_mtimes "$snapshot_output_mtimes"
     write_text_field vocab_mtimes "$snapshot_vocab_mtimes"
     write_text_field raw_metadata_mtimes "$snapshot_raw_metadata_mtimes"
+    write_text_field configuration_key "$(configuration_key "$step")"
     write_text_field state_key "$snapshot_state_key"
     write_text_field previous_state_key "$snapshot_previous_state_key"
     write_text_field output_file_sizes "$snapshot_output_sizes"

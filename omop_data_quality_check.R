@@ -5,17 +5,19 @@
 # Runs OHDSI DataQualityDashboard against the final OMOP database. DQD reads
 # DuckDB in parallel and writes JSON/CSV first; the CSV is imported to the
 # DuckDB results schema only after the parallel checks finish.
-# Runtime paths are self-contained under /mnt/dev/sda1 except for the
-# NVMe DuckDB temp/spill directory, which is removed after successful runs when
-# this script created it.
+# Runtime paths are supplied by the Nextflow wrapper.
 
 options(warn = 1)
 
 stamp <- format(Sys.time(), "%Y-%m-%d_%H%M%S")
 
-get_env <- function(name, default) {
+get_env <- function(name, default = NULL) {
   value <- Sys.getenv(name, unset = NA_character_)
-  if (is.na(value) || !nzchar(value)) default else value
+  if (is.na(value) || !nzchar(value)) {
+    if (is.null(default)) stop("Missing required environment variable: ", name)
+    return(default)
+  }
+  value
 }
 
 as_int_env <- function(name, default) {
@@ -28,12 +30,9 @@ log_msg <- function(...) {
   flush.console()
 }
 
-root_dir <- get_env("ROOT_DIR", "/mnt/dev/sda1")
-script_dir <- get_env("SCRIPT_DIR", file.path(root_dir, "ETL_scripts"))
-omop_dir <- get_env("OMOP_DIR", file.path(root_dir, "OMOP"))
-db_file <- get_env("DB_FILE", file.path(omop_dir, "Trinetx_OMOP_final.duckdb"))
-output_folder <- get_env("DQD_OUTPUT_DIR", file.path(omop_dir, "DQD"))
-log_dir <- get_env("LOG_DIR", file.path(script_dir, "logs"))
+db_file <- get_env("DB_FILE")
+output_folder <- get_env("DQD_OUTPUT_DIR")
+log_dir <- get_env("LOG_DIR")
 
 cdm_schema <- get_env("CDM_SCHEMA", "cdm")
 vocab_schema <- get_env("VOCAB_SCHEMA", "vocab")
@@ -45,17 +44,8 @@ dqd_threads <- as_int_env("DQD_THREADS", 1L)
 duckdb_threads <- as_int_env("DUCKDB_THREADS", as_int_env("THREADS", 48L))
 memory_limit <- get_env("DUCKDB_MEMORY_LIMIT", get_env("MEM_LIMIT", "480GB"))
 max_temp_size <- get_env("DUCKDB_MAX_TEMP_SIZE", get_env("MAX_TEMP_SIZE", "3200GB"))
-temp_base <- get_env("TEMP_BASE", "/mnt/dev/nvme1n1p1/tmp_duckdb_dqd")
+temp_dir <- get_env("TEMP_DIR")
 
-if (!nzchar(Sys.getenv("TEMP_DIR"))) {
-  temp_dir <- file.path(temp_base, sprintf("dqd_%s_%s", stamp, Sys.getpid()))
-  clean_temp_dir <- TRUE
-} else {
-  temp_dir <- Sys.getenv("TEMP_DIR")
-  clean_temp_dir <- FALSE
-}
-
-keep_temp <- get_env("KEEP_TEMP", "0") == "1"
 run_id <- get_env("RUN_ID", sprintf("dqd_%s_%s", stamp, Sys.getpid()))
 
 json_file <- get_env("DQD_JSON_FILE", file.path(output_folder, sprintf("dqd_results_%s.json", run_id)))
@@ -63,13 +53,6 @@ csv_file <- get_env("DQD_CSV_FILE", file.path(output_folder, sprintf("dqd_result
 extension_dir <- get_env("DUCKDB_EXTENSION_DIR", file.path(output_folder, "duckdb_extensions"))
 dqd_output_file <- basename(json_file)
 dqd_csv_file <- basename(csv_file)
-
-cleanup <- function() {
-  if (clean_temp_dir && !keep_temp && dir.exists(temp_dir)) {
-    unlink(temp_dir, recursive = TRUE, force = TRUE)
-  }
-}
-on.exit(cleanup(), add = TRUE)
 
 for (path in c(output_folder, log_dir, temp_dir, extension_dir)) {
   dir.create(path, recursive = TRUE, showWarnings = FALSE)

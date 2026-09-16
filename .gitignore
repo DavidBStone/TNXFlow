@@ -71,6 +71,16 @@ Thumbs.db
 
 Archive/
 
+# --- Local project-development documents ---
+Deduplication_types_summary.md
+ETL_pipeline_fig.txt
+FULL_Trinetx_OMOP_database_description.txt
+deduplication_logic.md
+joss.code-workspace
+publication_spec.md
+wrapper_conformity_check.txt
+wrapper_template.txt
+
 *.status
 
 # --- Nextflow runtime artifacts ---
@@ -79,4 +89,3 @@ nextflow_etl/nextflow_home/
 nextflow_etl/nextflow_logs/
 nextflow_etl/nextflow_state/
 nextflow_etl/nextflow_work/
-

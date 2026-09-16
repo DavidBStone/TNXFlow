@@ -3,35 +3,24 @@ set -euo pipefail
 
 ###############################################################################
 # TriNetX CSV -> curated Parquet using DuckDB and format_trinetx.sql.
-#
-# Runtime defaults are intentionally aggressive for the dual EPYC / 512GB box,
-# but every knob remains overrideable through the nohup environment.
-#
-# Environment knobs:
-#   DUCKDB_BIN=...       path to duckdb cli
-#   THREADS=96           DuckDB threads
-#   MEMORY_LIMIT=500GB   DuckDB memory cap
-#   JOBS=1               number of tables processed concurrently
-#   NUMACTL=1            use numactl --interleave=all when available
-#   IN_DIR=...           input CSV directory
-#   OUT_DIR=...          output Parquet directory
-#   SQL_FILE=...         SQL template path
+# Configuration may be overridden through the environment variables below.
 ###############################################################################
 
-SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" >/dev/null 2>&1 && pwd)"
-STAMP="$(date +%F_%H%M%S)"
+###############################################################################
+# Initialization
+###############################################################################
 
-IN_DIR="${IN_DIR:-/mnt/dev/sda1/Trinetx_2025_dedup26}"
-OUT_DIR="${OUT_DIR:-/mnt/dev/sda1/Trinetx_2025_formatted}"
-LOG_DIR="${LOG_DIR:-${SCRIPT_DIR}/logs}"
-LOG_FILE="${LOG_FILE:-${LOG_DIR}/format_${STAMP}.log}"
-SQL_FILE="${SQL_FILE:-${SCRIPT_DIR}/format_trinetx.sql}"
-DEFAULT_DUCKDB_BIN="/home/davidbstone_admin/.duckdb/cli/1.4.4/duckdb"
-if [[ -x "$DEFAULT_DUCKDB_BIN" ]]; then
-  DUCKDB_BIN="${DUCKDB_BIN:-$DEFAULT_DUCKDB_BIN}"
-else
-  DUCKDB_BIN="${DUCKDB_BIN:-duckdb}"
-fi
+[[ $# -eq 0 ]] || { echo "This wrapper accepts no command-line arguments; run it through Nextflow." >&2; exit 2; }
+
+STAMP="$(date +%F_%H%M%S)"
+start_epoch="$(date +%s)"
+
+IN_DIR="${IN_DIR:?Set IN_DIR through Nextflow}"
+OUT_DIR="${OUT_DIR:?Set OUT_DIR through Nextflow}"
+LOG_DIR="${LOG_DIR:?Set LOG_DIR through Nextflow}"
+LOG_FILE="${LOG_DIR}/format_${STAMP}.log"
+SQL_FILE="${SQL_FILE:?Set SQL_FILE through Nextflow}"
+DUCKDB_BIN="${DUCKDB_BIN:?Set DUCKDB_BIN through Nextflow}"
 DATE_SUFFIX="${DATE_SUFFIX:-_yyyymm}"
 
 THREADS="${THREADS:-96}"
@@ -39,35 +28,54 @@ MEMORY_LIMIT="${MEMORY_LIMIT:-500GB}"
 JOBS="${JOBS:-1}"
 NUMACTL="${NUMACTL:-1}"
 
-CLEAN_NVME_TMP=0
-NVME_TMP_ROOT="${NVME_TMP_ROOT:-/mnt/dev/nvme1n1p1/tmp_duckdb_trinetx}"
-if [[ -d "/mnt/dev/nvme1n1p1" ]]; then
-  if [[ -z "${NVME_TMP:-}" ]]; then
-    NVME_TMP="$NVME_TMP_ROOT/format_trinetx_${STAMP}_$$"
-    CLEAN_NVME_TMP=1
-  fi
-  mkdir -p "$NVME_TMP"
-  export TMPDIR="$NVME_TMP"
+ALL_TABLES=(patient oncology_treatment tumor vitals_signs tumor_properties chemo_lines genomic medication_drug medication_ingredient lab_result encounter diagnosis procedure)
+if [[ -n "${TABLES:-}" ]]; then
+  read -r -a TABLE_LIST <<<"${TABLES}"
+else
+  TABLE_LIST=("${ALL_TABLES[@]}")
 fi
 
+###############################################################################
+# Working directories and cleanup
+###############################################################################
+
+TEMP_BASE="${TEMP_BASE:?Set TEMP_BASE through Nextflow}"
+TEMP_DIR="$TEMP_BASE/format_trinetx_${STAMP}_$$"
+mkdir -p "$TEMP_DIR"
+export TMPDIR="$TEMP_DIR"
+
 mkdir -p "$OUT_DIR" "$LOG_DIR"
-: > "$LOG_FILE"
+
+for table in "${ALL_TABLES[@]}"; do
+  rm -f "$OUT_DIR/${table}.parquet.tmp"
+done
 
 timestamp() { date +"%Y-%m-%d %H:%M:%S"; }
 
 log() {
-  echo "[$(timestamp)] $*" | tee -a "$LOG_FILE" >/dev/null
+  printf '[%s] %s\n' "$(timestamp)" "$*" >>"$LOG_FILE"
 }
 
 cleanup() {
   local status=$?
   trap - EXIT INT TERM HUP
-  if [[ "$CLEAN_NVME_TMP" == "1" && -n "${NVME_TMP:-}" ]]; then
-    rm -rf "$NVME_TMP"
-  fi
+  rm -rf -- "$TEMP_DIR"
   exit "$status"
 }
 trap cleanup EXIT INT TERM HUP
+
+###############################################################################
+# Input and requirement validation
+###############################################################################
+
+[[ -d "$IN_DIR" ]] || { log "ERROR: input directory not found: $IN_DIR"; exit 1; }
+[[ -r "$IN_DIR" ]] || { log "ERROR: input directory is not readable: $IN_DIR"; exit 1; }
+[[ -w "$OUT_DIR" ]] || { log "ERROR: output directory is not writable: $OUT_DIR"; exit 1; }
+[[ -w "$TMPDIR" ]] || { log "ERROR: temporary directory is not writable: $TMPDIR"; exit 1; }
+[[ "$THREADS" =~ ^[1-9][0-9]*$ ]] || { log "ERROR: THREADS must be a positive integer: $THREADS"; exit 1; }
+[[ "$JOBS" =~ ^[1-9][0-9]*$ ]] || { log "ERROR: JOBS must be a positive integer: $JOBS"; exit 1; }
+(( ${#TABLE_LIST[@]} > 0 )) || { log "ERROR: no input tables selected"; exit 1; }
+[[ -x /usr/bin/time ]] || { log "ERROR: required executable not found: /usr/bin/time"; exit 1; }
 
 if ! command -v "$DUCKDB_BIN" >/dev/null 2>&1; then
   log "ERROR: duckdb CLI not found: $DUCKDB_BIN"
@@ -80,6 +88,14 @@ if [[ ! -f "$SQL_FILE" ]]; then
   log "ERROR: SQL template not found: $SQL_FILE"
   exit 1
 fi
+
+for table in "${TABLE_LIST[@]}"; do
+  [[ -f "$IN_DIR/$table.csv" ]] || { log "ERROR: input CSV not found: $IN_DIR/$table.csv"; exit 1; }
+done
+
+###############################################################################
+# Execution staging
+###############################################################################
 
 sql_quote() {
   local value=$1
@@ -158,15 +174,6 @@ build_columns_schema() {
   done
 }
 
-has_date_col() {
-  local needle=$1
-  local c
-  for c in "${date_cols[@]}"; do
-    [[ "$c" == "$needle" ]] && return 0
-  done
-  return 1
-}
-
 build_select_list() {
   local exprs=()
   local c
@@ -199,7 +206,7 @@ render_sql() {
 
   template="${template//__THREADS__/$THREADS}"
   template="${template//__MEMORY_LIMIT__/$MEMORY_LIMIT}"
-  template="${template//__TMPDIR__/$(sql_quote "${TMPDIR:-/tmp}")}"
+  template="${template//__TMPDIR__/$(sql_quote "$TMPDIR")}"
   template="${template//__CSV__/$(sql_quote "$csv")}"
   template="${template//__OUT_TMP__/$(sql_quote "$out_tmp")}"
   template="${template//__COLUMNS_SCHEMA__/$columns_schema}"
@@ -212,13 +219,8 @@ run_table() {
   local table=$1
   local csv="${IN_DIR}/${table}.csv"
   local out="${OUT_DIR}/${table}.parquet"
-  local out_tmp="${out}.tmp_${STAMP}_$$"
-  local rendered_sql="${TMPDIR:-/tmp}/format_${table}_${STAMP}_$$.sql"
-
-  if [[ ! -f "$csv" ]]; then
-    log "SKIP ${table}: missing ${csv}"
-    return 0
-  fi
+  local out_tmp="${out}.tmp"
+  local rendered_sql="$TMPDIR/format_${table}_${STAMP}_$$.sql"
 
   set_table_metadata "$table"
 
@@ -228,23 +230,14 @@ run_table() {
     echo "CSV: ${csv}"
     echo "OUT: ${out}"
     echo "OUT_TMP: ${out_tmp}"
-    echo "SQL_TEMPLATE: ${SQL_FILE}"
     echo "RENDERED_SQL: ${rendered_sql}"
-    echo "THREADS: ${THREADS}"
-    echo "MEMORY_LIMIT: ${MEMORY_LIMIT}"
-    echo "JOBS: ${JOBS}"
-    echo "NUMACTL: ${NUMACTL}"
-    echo "TMPDIR: ${TMPDIR:-<default>}"
-    echo "EXPLICIT_SCHEMA: yes"
-    echo "GLOBAL_ORDER_BY: no"
-    echo "Started: $(timestamp)"
   } >>"$LOG_FILE"
 
-  rm -f "$out_tmp"
   render_sql "$csv" "$out_tmp" "$rendered_sql"
 
   local sql_text
   sql_text="$(<"$rendered_sql")"
+  rm -f "$rendered_sql"
 
   local duckdb_cmd=("$DUCKDB_BIN" -unsigned -c "$sql_text")
   if [[ "$NUMACTL" == "1" ]] && command -v numactl >/dev/null 2>&1; then
@@ -258,7 +251,7 @@ run_table() {
   set -e
 
   if [[ $rc -ne 0 ]]; then
-    log "FAIL ${table} (rc=${rc}) see ${LOG_FILE}"
+    log "FAIL ${table} (rc=${rc})"
     rm -f "$out_tmp"
     return $rc
   fi
@@ -268,69 +261,73 @@ run_table() {
     return 2
   fi
 
+  #############################################################################
+  # Final output
+  #############################################################################
+
   mv -f "$out_tmp" "$out"
-  log "DONE  ${table} (see ${LOG_FILE})"
+  log "DONE  ${table} -> ${out}"
 }
 
-ALL_TABLES=(patient oncology_treatment tumor vitals_signs tumor_properties chemo_lines genomic medication_drug medication_ingredient lab_result encounter diagnosis procedure)
+###############################################################################
+# Run-configuration logging
+###############################################################################
 
-if [[ -n "${TABLES:-}" ]]; then
-  read -r -a TABLE_LIST <<<"${TABLES}"
-else
-  TABLE_LIST=("${ALL_TABLES[@]}")
-fi
-
+log "Starting TriNetX CSV formatting"
 log "Input:  ${IN_DIR}"
 log "Output: ${OUT_DIR}"
 log "SQL:    ${SQL_FILE}"
+log "Log:    ${LOG_FILE}"
+log "Temp:   ${TMPDIR}"
 log "Tables: ${TABLE_LIST[*]}"
 log "Threads: ${THREADS}, Memory: ${MEMORY_LIMIT}, Jobs: ${JOBS}, Numactl: ${NUMACTL}"
 log "Optimizations: explicit CSV schemas, no format-time global ORDER BY"
 log "----"
 
-running=0
-pids=()
+###############################################################################
+# Processing
+###############################################################################
+
 fail=0
 
 if [[ "$JOBS" -le 1 ]]; then
   for t in "${TABLE_LIST[@]}"; do
     run_table "$t" || fail=1
   done
-  if [[ $fail -ne 0 ]]; then
-    log "ONE OR MORE TABLES FAILED"
-    exit 1
-  fi
-  log "ALL DONE"
-  exit 0
-fi
+else
+  running=0
+  pids=()
 
-waitn_ok=0
-(wait -n) 2>/dev/null && waitn_ok=1 || true
+  for t in "${TABLE_LIST[@]}"; do
+    run_table "$t" &
+    pids+=("$!")
+    ((running+=1))
 
-for t in "${TABLE_LIST[@]}"; do
-  run_table "$t" &
-  pids+=($!)
-  ((running+=1))
-
-  if (( running >= JOBS )); then
-    if (( waitn_ok == 1 )); then
-      wait -n || fail=1
-      ((running-=1))
-    else
+    if (( running >= JOBS )); then
       wait "${pids[0]}" || fail=1
       pids=("${pids[@]:1}")
       ((running-=1))
     fi
-  fi
-done
+  done
 
-for pid in "${pids[@]}"; do
-  wait "$pid" || fail=1
-done
+  for pid in "${pids[@]}"; do
+    wait "$pid" || fail=1
+  done
+fi
 
 if [[ $fail -ne 0 ]]; then
-  log "ONE OR MORE TABLES FAILED"
+  log "ERROR: one or more tables failed"
   exit 1
 fi
 
-log "ALL DONE"
+###############################################################################
+# Final log
+###############################################################################
+
+end_epoch="$(date +%s)"
+elapsed="$((end_epoch - start_epoch))"
+
+log "TriNetX CSV formatting completed successfully"
+log "Final output: $OUT_DIR"
+log "$(printf 'Total elapsed: %dh %dm %ds' "$((elapsed/3600))" "$(((elapsed%3600)/60))" "$((elapsed%60))")"
+

@@ -68,7 +68,7 @@ PRAGMA threads = 6;
 PRAGMA memory_limit = '480GB';
 
 -- Runtime tuning: direct temporary spill files to fast NVMe scratch space.
-PRAGMA temp_directory = '/mnt/dev/nvme1n1p1/tmp_duckdb_cdm_build';
+PRAGMA temp_directory = '__TEMP_DIR__';
 
 -- Runtime tuning: allow DuckDB to reorder inserts internally for better
 -- execution efficiency because this ETL does not depend on insertion order.
@@ -76,32 +76,32 @@ SET preserve_insertion_order = false;
 
 -- Step 1: define the main source directory that holds the formatted TriNetX
 -- parquet files. Later source views and tables read from this variable.
-SET VARIABLE tnx_dir = '/mnt/dev/sda1/Trinetx_2025_formatted';
+SET VARIABLE tnx_dir = '__TNX_DIR__';
 
 -- Step 1: define the deduplicated DuckDB source database that contains the
 -- large core clinical event tables after TriNetX cleanup and reassignment.
-SET VARIABLE src_db = '/mnt/dev/sda1/Trinetx_2025_formatted/deduplication.duckdb';
+SET VARIABLE src_db = '__SRC_DB__';
 
 -- Step 1: define the NVMe-backed scratch DuckDB file that stores one-time
 -- batch-tagged source slices outside the final OMOP database.
-SET VARIABLE partition_db = '/mnt/dev/nvme1n1p1/tmp_duckdb_cdm_build/cdm_build_partitions.duckdb';
+SET VARIABLE partition_db = '__PARTITION_DB__';
 
 -- Step 1: define the NVMe-backed directory that stores per-batch domain
 -- outputs as parquet files. This replaces the previous design that appended
 -- every batch into one ever-growing work-database table.
-SET VARIABLE batch_output_dir = '/mnt/dev/nvme1n1p1/tmp_duckdb_cdm_build/batch_outputs_default';
+SET VARIABLE batch_output_dir = '__BATCH_OUTPUT_DIR__';
 
 -- Step 9 parallel finalize control: numbered final-domain chunk files are
 -- written here before a serial final assembly reads them into the work DB.
-SET VARIABLE finalize_output_dir = '/mnt/dev/nvme1n1p1/tmp_duckdb_cdm_build/finalize_outputs_default';
+SET VARIABLE finalize_output_dir = '__FINALIZE_OUTPUT_DIR__';
 
 -- Per-batch isolated workers export compact batch meta summaries here; the
 -- wrapper merges them into the main work DB before finalize.
-SET VARIABLE batch_meta_output_dir = '/mnt/dev/nvme1n1p1/tmp_duckdb_cdm_build/batch_meta_default';
+SET VARIABLE batch_meta_output_dir = '__BATCH_META_OUTPUT_DIR__';
 
 -- Step 1: define the directory that contains the Athena vocabulary CSV files
 -- used to translate source codes into OMOP standard concepts.
-SET VARIABLE vocab_dir = '/mnt/dev/sda1/OMOP/omop_vocab/vocab';
+SET VARIABLE vocab_dir = '__VOCAB_DIR__';
 
 -- Step 1 batch control: the wrapper sets the stable patient-hash modulus used
 -- to decide which patients belong to the current batch. In non-batched runs

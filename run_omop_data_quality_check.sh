@@ -1,41 +1,20 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-usage() {
-  cat >&2 <<'USAGE'
-Usage: run_omop_data_quality_check.sh
+###############################################################################
+# Initialization
+###############################################################################
 
-Runs OHDSI DataQualityDashboard against the TriNetX final OMOP DuckDB file.
+# Runs OHDSI DataQualityDashboard against the final OMOP database.
+[[ $# -eq 0 ]] || { echo "This wrapper accepts no command-line arguments; run it through Nextflow." >&2; exit 2; }
 
-Defaults are self-contained under /mnt/dev/sda1:
-  DB_FILE=/mnt/dev/sda1/OMOP/Trinetx_OMOP_final.duckdb
-  DQD_OUTPUT_DIR=/mnt/dev/sda1/OMOP/DQD
-  LOG_DIR=/mnt/dev/sda1/ETL_scripts/logs
-  TEMP_BASE=/mnt/dev/nvme1n1p1/tmp_duckdb_dqd
-
-Important overrides:
-  ROOT_DIR, OMOP_DIR, DB_FILE, DQD_OUTPUT_DIR, LOG_DIR
-  CDM_SCHEMA, VOCAB_SCHEMA, RESULTS_SCHEMA, RESULTS_TABLE
-  DQD_THREADS, DUCKDB_THREADS, DUCKDB_MEMORY_LIMIT, DUCKDB_MAX_TEMP_SIZE, TEMP_BASE, TEMP_DIR
-  KEEP_TEMP=1       keep the script-created temp directory after completion
-  NUMACTL=1         run R with numactl --interleave=all when available
-USAGE
-  exit 2
-}
-
-if [[ "${1:-}" == "-h" || "${1:-}" == "--help" ]]; then
-  usage
-fi
-
-SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" >/dev/null 2>&1 && pwd)"
 STAMP="$(date +%F_%H%M%S)"
 
-ROOT_DIR="${ROOT_DIR:-/mnt/dev/sda1}"
-OMOP_DIR="${OMOP_DIR:-$ROOT_DIR/OMOP}"
-DB_FILE="${DB_FILE:-$OMOP_DIR/Trinetx_OMOP_final.duckdb}"
-DQD_OUTPUT_DIR="${DQD_OUTPUT_DIR:-$OMOP_DIR/DQD}"
-LOG_DIR="${LOG_DIR:-$SCRIPT_DIR/logs}"
-R_SCRIPT="${R_SCRIPT:-$SCRIPT_DIR/omop_data_quality_check.R}"
+OMOP_DIR="${OMOP_DIR:?Set OMOP_DIR through Nextflow}"
+DB_FILE="$OMOP_DIR/Trinetx_OMOP_final.duckdb"
+DQD_OUTPUT_DIR="${DQD_OUTPUT_DIR:?Set DQD_OUTPUT_DIR through Nextflow}"
+LOG_DIR="${LOG_DIR:?Set LOG_DIR through Nextflow}"
+R_SCRIPT="${R_SCRIPT:?Set R_SCRIPT through Nextflow}"
 
 CDM_SCHEMA="${CDM_SCHEMA:-cdm}"
 VOCAB_SCHEMA="${VOCAB_SCHEMA:-vocab}"
@@ -46,32 +25,38 @@ DQD_THREADS="${DQD_THREADS:-1}"
 DUCKDB_THREADS="${DUCKDB_THREADS:-${THREADS:-48}}"
 DUCKDB_MEMORY_LIMIT="${DUCKDB_MEMORY_LIMIT:-${MEM_LIMIT:-480GB}}"
 DUCKDB_MAX_TEMP_SIZE="${DUCKDB_MAX_TEMP_SIZE:-${MAX_TEMP_SIZE:-3200GB}}"
-TEMP_BASE="${TEMP_BASE:-/mnt/dev/nvme1n1p1/tmp_duckdb_dqd}"
+TEMP_BASE="${TEMP_BASE:?Set TEMP_BASE through Nextflow}"
 NUMACTL="${NUMACTL:-1}"
 KEEP_TEMP="${KEEP_TEMP:-0}"
 RUN_ID="${RUN_ID:-dqd_${STAMP}_$$}"
-LOG_FILE="${LOG_FILE:-$LOG_DIR/omop_data_quality_check_${STAMP}.log}"
+LOG_FILE="$LOG_DIR/omop_data_quality_check_${STAMP}.log"
+DQD_JSON_FILE="$DQD_OUTPUT_DIR/dqd_results_${RUN_ID}.json"
+DQD_CSV_FILE="$DQD_OUTPUT_DIR/dqd_results_${RUN_ID}.csv"
+DUCKDB_EXTENSION_DIR="$DQD_OUTPUT_DIR/duckdb_extensions"
 
-if [[ -z "${TEMP_DIR:-}" ]]; then
-  TEMP_DIR="$TEMP_BASE/${RUN_ID}"
-  CLEAN_TEMP_DIR=1
-else
-  CLEAN_TEMP_DIR=0
-fi
+###############################################################################
+# Working directories and cleanup
+###############################################################################
 
+TEMP_DIR="$TEMP_BASE/${RUN_ID}"
+
+rm -f -- "$DQD_JSON_FILE" "$DQD_CSV_FILE"
 mkdir -p "$LOG_DIR" "$DQD_OUTPUT_DIR" "$TEMP_DIR"
 
 cleanup() {
   local status=$?
   trap - EXIT INT TERM HUP
-  if [[ "$CLEAN_TEMP_DIR" == "1" && "$KEEP_TEMP" != "1" ]]; then
-    rm -rf "$TEMP_DIR"
+  if [[ "$KEEP_TEMP" != "1" ]]; then
+    rm -rf -- "$TEMP_DIR" || true
   else
-    printf 'Keeping DQD temp directory: %s\n' "$TEMP_DIR" >>"$LOG_FILE"
+    printf 'Keeping DQD temp directory: %s\n' "$TEMP_DIR" >>"$LOG_FILE" || true
   fi
   exit "$status"
 }
-trap cleanup EXIT INT TERM HUP
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
 
 log() {
   local ts
@@ -79,20 +64,33 @@ log() {
   printf '[%s] %s\n' "$ts" "$*" | tee -a "$LOG_FILE"
 }
 
+###############################################################################
+# Input and requirement validation
+###############################################################################
+
+command -v Rscript >/dev/null 2>&1 || { echo "Rscript not found" >&2; exit 2; }
 [[ -f "$DB_FILE" ]] || { echo "Missing DB_FILE: $DB_FILE" >&2; exit 2; }
 [[ -f "$R_SCRIPT" ]] || { echo "Missing R_SCRIPT: $R_SCRIPT" >&2; exit 2; }
 
-export ROOT_DIR OMOP_DIR DB_FILE DQD_OUTPUT_DIR LOG_DIR SCRIPT_DIR
+###############################################################################
+# Execution staging
+###############################################################################
+
+export DB_FILE DQD_OUTPUT_DIR LOG_DIR
 export CDM_SCHEMA VOCAB_SCHEMA RESULTS_SCHEMA RESULTS_TABLE
-export DQD_THREADS DUCKDB_THREADS DUCKDB_MEMORY_LIMIT DUCKDB_MAX_TEMP_SIZE TEMP_BASE TEMP_DIR KEEP_TEMP RUN_ID
-export DQD_JSON_FILE="${DQD_JSON_FILE:-$DQD_OUTPUT_DIR/dqd_results_${RUN_ID}.json}"
-export DQD_CSV_FILE="${DQD_CSV_FILE:-$DQD_OUTPUT_DIR/dqd_results_${RUN_ID}.csv}"
-export DUCKDB_EXTENSION_DIR="${DUCKDB_EXTENSION_DIR:-$DQD_OUTPUT_DIR/duckdb_extensions}"
+export DQD_THREADS DUCKDB_THREADS DUCKDB_MEMORY_LIMIT DUCKDB_MAX_TEMP_SIZE TEMP_DIR KEEP_TEMP RUN_ID
+export DQD_JSON_FILE DQD_CSV_FILE
+export DUCKDB_EXTENSION_DIR
+export TMPDIR="$TEMP_DIR"
 
 cmd=(Rscript --vanilla "$R_SCRIPT")
 if [[ "$NUMACTL" == "1" ]] && command -v numactl >/dev/null 2>&1; then
   cmd=(numactl --interleave=all "${cmd[@]}")
 fi
+
+###############################################################################
+# Run-configuration logging
+###############################################################################
 
 log "db_file=$DB_FILE"
 log "output_dir=$DQD_OUTPUT_DIR"
@@ -101,5 +99,12 @@ log "dqd_threads=$DQD_THREADS duckdb_threads=$DUCKDB_THREADS memory_limit=$DUCKD
 log "results_schema=$RESULTS_SCHEMA results_table=$RESULTS_TABLE"
 log "command=${cmd[*]}"
 
+###############################################################################
+# Processing
+###############################################################################
+
+# R handles result creation, database import, validation, and final reporting.
 "${cmd[@]}" >>"$LOG_FILE" 2>&1
 log "DQD run finished"
+
+# The EXIT trap handles final cleanup.

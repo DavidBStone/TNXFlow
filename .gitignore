@@ -80,6 +80,7 @@ joss.code-workspace
 publication_spec.md
 wrapper_conformity_check.txt
 wrapper_template.txt
+dir10k.yaml
 
 *.status
 

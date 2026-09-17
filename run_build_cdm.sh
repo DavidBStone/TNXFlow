@@ -8,6 +8,7 @@ set -euo pipefail
 # Builds OMOP CDM tables from deduplicated TriNetX data and vocabularies.
 [[ $# -eq 0 ]] || { echo "This wrapper accepts no command-line arguments; run it through Nextflow." >&2; exit 2; }
 
+RENDERER_ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 STAMP="$(date +%F_%H%M%S)"
 START_EPOCH="$(date +%s)"
 TNX_DIR="${TNX_DIR:?Set TNX_DIR through Nextflow}"
@@ -151,6 +152,8 @@ mkdir -p \
 
 [[ -x "$DUCKDB_BIN" ]] || { echo "DuckDB binary is missing or not executable: $DUCKDB_BIN" >&2; exit 2; }
 command -v python3 >/dev/null 2>&1 || { echo "Python 3 not found" >&2; exit 2; }
+python3 -c 'import sys; raise SystemExit(sys.version_info < (3, 10))' || { echo "Python 3.10 or newer is required: $(python3 --version 2>&1)" >&2; exit 2; }
+[[ -f "$RENDERER_ROOT/etl_sql_renderer/__main__.py" ]] || { echo "SQL renderer package not found beneath: $RENDERER_ROOT" >&2; exit 2; }
 [[ -x /usr/bin/time ]] || { echo "Required executable not found: /usr/bin/time" >&2; exit 2; }
 [[ -d "$TNX_DIR" ]] || { echo "Missing TNX_DIR: $TNX_DIR" >&2; exit 2; }
 [[ -f "$SRC_DB" ]] || { echo "Missing SRC_DB: $SRC_DB" >&2; exit 2; }
@@ -198,168 +201,31 @@ render_phase_sql() {
   local phase_temp_dir=${9:-$DUCKDB_TEMP_DIR}
 
   mkdir -p "$phase_temp_dir"
-  python3 - "$SQL_FILE" "$output_sql" "$phase" "$phase_threads" "$phase_mem_limit" "$phase_temp_dir" "$PARTITION_DB_FILE" "$BATCH_OUTPUT_DIR" "$BATCH_META_OUTPUT_DIR" "$FINALIZE_OUTPUT_DIR" "$TNX_DIR" "$SRC_DB" "$VOCAB_DIR" "$BATCH_COUNT" "$batch_remainder" "$batch_id" "$CONDITION_PERSON_CHUNK_SIZE" "$PROCEDURE_PERSON_CHUNK_SIZE" "$MEASUREMENT_PERSON_CHUNK_SIZE" "$DRUG_PERSON_CHUNK_SIZE" "$OBSERVATION_PERSON_CHUNK_SIZE" "$selected_source_table" "$selected_chunk_id" <<'PY'
-import re
-import sys
-from pathlib import Path
-
-def sql_quote(value: str) -> str:
-    return value.replace("'", "''")
-
-(
-    template_path,
-    output_path,
-    phase,
-    threads,
-    mem_limit,
-    temp_dir,
-    partition_db,
-    batch_output_dir,
-    batch_meta_output_dir,
-    finalize_output_dir,
-    tnx_dir,
-    src_db,
-    vocab_dir,
-    batch_count,
-    batch_remainder,
-    batch_id,
-    condition_chunk_size,
-    procedure_chunk_size,
-    measurement_chunk_size,
-    drug_chunk_size,
-    observation_chunk_size,
-    selected_source_table,
-    selected_chunk_id,
-) = sys.argv[1:]
-
-s = Path(template_path).read_text()
-common_marker = '-- >>> COMMON END'
-prep_marker = '-- >>> PREP START'
-partition_marker = '-- >>> PARTITION START'
-batch_marker = '-- >>> BATCH START'
-merge_marker = '-- >>> MERGE BATCH META START'
-finalize_marker = '-- >>> FINALIZE START'
-
-try:
-    common_ix = s.index(common_marker)
-    prep_ix = s.index(prep_marker)
-    partition_ix = s.index(partition_marker)
-    batch_ix = s.index(batch_marker)
-    merge_ix = s.index(merge_marker)
-    finalize_ix = s.index(finalize_marker)
-except ValueError as exc:
-    raise SystemExit(f"Missing batching marker in SQL template: {exc}")
-
-common = s[:common_ix]
-prep_prelude = s[common_ix:prep_ix]
-prep = s[prep_ix:partition_ix]
-partition = s[partition_ix:batch_ix]
-batch = s[batch_ix:merge_ix]
-merge_batch_meta = s[merge_ix:finalize_ix]
-finalize = s[finalize_ix:]
-
-finalize_markers = {
-    "condition_plan": "-- >>> FINALIZE CONDITION PLAN START",
-    "condition_chunk": "-- >>> FINALIZE CONDITION CHUNK START",
-    "condition_assemble": "-- >>> FINALIZE CONDITION ASSEMBLE START",
-    "procedure_plan": "-- >>> FINALIZE PROCEDURE PLAN START",
-    "procedure_chunk": "-- >>> FINALIZE PROCEDURE CHUNK START",
-    "procedure_assemble": "-- >>> FINALIZE PROCEDURE ASSEMBLE START",
-    "measurement_plan": "-- >>> FINALIZE MEASUREMENT PLAN START",
-    "measurement_chunk": "-- >>> FINALIZE MEASUREMENT CHUNK START",
-    "measurement_cleanup": "-- >>> FINALIZE MEASUREMENT CLEANUP START",
-    "drug_plan": "-- >>> FINALIZE DRUG PLAN START",
-    "drug_chunk": "-- >>> FINALIZE DRUG CHUNK START",
-    "drug_cleanup": "-- >>> FINALIZE DRUG CLEANUP START",
-    "device": "-- >>> FINALIZE DEVICE START",
-    "observation_plan": "-- >>> FINALIZE OBSERVATION PLAN START",
-    "observation_chunk": "-- >>> FINALIZE OBSERVATION CHUNK START",
-    "observation_cleanup": "-- >>> FINALIZE OBSERVATION CLEANUP START",
-    "death": "-- >>> FINALIZE DEATH START",
-    "episode": "-- >>> FINALIZE EPISODE START",
-    "episode_event": "-- >>> FINALIZE EPISODE EVENT START",
-    "summary": "-- >>> FINALIZE SUMMARY START",
-}
-
-phase_map = {
-    "prep": common + prep_prelude + prep,
-    "partition": common + partition,
-    "batch": common + batch,
-    "merge_batch_meta": common + merge_batch_meta,
-}
-
-if phase in finalize_markers or phase == "tail":
-    ordered = list(finalize_markers.items())
-    starts = []
-    for name, marker in ordered:
-        try:
-            starts.append((name, finalize.index(marker)))
-        except ValueError as exc:
-            raise SystemExit(f"Missing finalize marker {marker}: {exc}")
-    starts.sort(key=lambda item: item[1])
-    finalize_prelude = finalize[:starts[0][1]]
-    spans = {}
-    for idx, (name, start_ix) in enumerate(starts):
-        end_ix = len(finalize) if idx == len(starts) - 1 else starts[idx + 1][1]
-        spans[name] = finalize[start_ix:end_ix]
-    readonly_chunk_phases = {
-        "condition_chunk",
-        "procedure_chunk",
-        "measurement_chunk",
-        "drug_chunk",
-        "observation_chunk",
-    }
-    common_runtime_end_marker = "-- Step 1: attach the deduplicated source database"
-    common_runtime_end_ix = common.index(common_runtime_end_marker)
-    readonly_common = common[:common_runtime_end_ix]
-    if phase == "tail":
-        phase_map[phase] = common + finalize_prelude + spans["death"] + spans["episode"] + spans["episode_event"] + spans["summary"]
-    elif phase in readonly_chunk_phases:
-        phase_map[phase] = readonly_common + spans[phase]
-    else:
-        phase_map[phase] = common + finalize_prelude + spans[phase]
-
-if phase not in phase_map:
-    raise SystemExit(f"Unsupported phase: {phase}")
-s = phase_map[phase]
-
-def replace_one(pattern: str, replacement: str, label: str) -> None:
-    global s
-    s, count = re.subn(pattern, lambda _: replacement, s, flags=re.MULTILINE)
-    if count != 1:
-        raise SystemExit(f"Expected exactly 1 {label} setting in SQL template, found {count}")
-
-replace_one(r"^PRAGMA\s+threads\s*=.*;$", f"PRAGMA threads = {threads};", "PRAGMA threads")
-replace_one(r"^PRAGMA\s+memory_limit\s*=.*;$", f"PRAGMA memory_limit = '{sql_quote(mem_limit)}';", "PRAGMA memory_limit")
-replace_one(r"^PRAGMA\s+temp_directory\s*=.*;$", f"PRAGMA temp_directory = '{sql_quote(temp_dir)}';", "PRAGMA temp_directory")
-replace_one(r"^SET\s+VARIABLE\s+partition_db\s*=.*;$", f"SET VARIABLE partition_db = '{sql_quote(partition_db)}';", "partition_db")
-replace_one(r"^SET\s+VARIABLE\s+batch_output_dir\s*=.*;$", f"SET VARIABLE batch_output_dir = '{sql_quote(batch_output_dir)}';", "batch_output_dir")
-replace_one(r"^SET\s+VARIABLE\s+finalize_output_dir\s*=.*;$", f"SET VARIABLE finalize_output_dir = '{sql_quote(finalize_output_dir)}';", "finalize_output_dir")
-replace_one(r"^SET\s+VARIABLE\s+batch_meta_output_dir\s*=.*;$", f"SET VARIABLE batch_meta_output_dir = '{sql_quote(batch_meta_output_dir)}';", "batch_meta_output_dir")
-replace_one(r"^SET\s+VARIABLE\s+tnx_dir\s*=.*;$", f"SET VARIABLE tnx_dir = '{sql_quote(tnx_dir)}';", "tnx_dir")
-replace_one(r"^SET\s+VARIABLE\s+src_db\s*=.*;$", f"SET VARIABLE src_db = '{sql_quote(src_db)}';", "src_db")
-replace_one(r"^SET\s+VARIABLE\s+vocab_dir\s*=.*;$", f"SET VARIABLE vocab_dir = '{sql_quote(vocab_dir)}';", "vocab_dir")
-replace_one(r"^SET\s+VARIABLE\s+batch_modulus\s*=.*;$", f"SET VARIABLE batch_modulus = {batch_count};", "batch_modulus")
-replace_one(r"^SET\s+VARIABLE\s+batch_remainder\s*=.*;$", f"SET VARIABLE batch_remainder = {batch_remainder};", "batch_remainder")
-replace_one(r"^SET\s+VARIABLE\s+batch_id\s*=.*;$", f"SET VARIABLE batch_id = {batch_id};", "batch_id")
-replace_one(r"^SET\s+VARIABLE\s+condition_person_chunk_size\s*=.*;$", f"SET VARIABLE condition_person_chunk_size = {condition_chunk_size};", "condition_person_chunk_size")
-replace_one(r"^SET\s+VARIABLE\s+procedure_person_chunk_size\s*=.*;$", f"SET VARIABLE procedure_person_chunk_size = {procedure_chunk_size};", "procedure_person_chunk_size")
-replace_one(r"^SET\s+VARIABLE\s+measurement_person_chunk_size\s*=.*;$", f"SET VARIABLE measurement_person_chunk_size = {measurement_chunk_size};", "measurement_person_chunk_size")
-replace_one(r"^SET\s+VARIABLE\s+drug_person_chunk_size\s*=.*;$", f"SET VARIABLE drug_person_chunk_size = {drug_chunk_size};", "drug_person_chunk_size")
-replace_one(r"^SET\s+VARIABLE\s+observation_person_chunk_size\s*=.*;$", f"SET VARIABLE observation_person_chunk_size = {observation_chunk_size};", "observation_person_chunk_size")
-replace_one(r"^SET\s+VARIABLE\s+resume_source_table\s*=.*;$", f"SET VARIABLE resume_source_table = '{sql_quote(selected_source_table)}';", "resume_source_table")
-replace_one(r"^SET\s+VARIABLE\s+resume_chunk_id\s*=.*;$", f"SET VARIABLE resume_chunk_id = {selected_chunk_id};", "resume_chunk_id")
-
-partition_attach = f"ATTACH '{sql_quote(partition_db)}' AS partitiondb;"
-if phase not in {"prep", "partition"}:
-    partition_attach = f"ATTACH '{sql_quote(partition_db)}' AS partitiondb (READ_ONLY);"
-if re.search(r"^ATTACH\s+'__PARTITION_DB__'\s+AS\s+partitiondb.*;$", s, flags=re.MULTILINE):
-    replace_one(r"^ATTACH\s+'__PARTITION_DB__'\s+AS\s+partitiondb.*;$", partition_attach, "partitiondb attach")
-s = s.replace("__SRC_DB__", sql_quote(src_db))
-s = s.replace("__PARTITION_DB__", sql_quote(partition_db))
-
-Path(output_path).write_text(s)
-PY
+  PYTHONPATH="$RENDERER_ROOT${PYTHONPATH:+:$PYTHONPATH}" \
+    python3 -m etl_sql_renderer build-cdm \
+    --template "$SQL_FILE" \
+    --output "$output_sql" \
+    --phase "$phase" \
+    --threads "$phase_threads" \
+    --memory-limit "$phase_mem_limit" \
+    --temp-dir "$phase_temp_dir" \
+    --tnx-dir "$TNX_DIR" \
+    --source-db "$SRC_DB" \
+    --vocab-dir "$VOCAB_DIR" \
+    --partition-db "$PARTITION_DB_FILE" \
+    --batch-output-dir "$BATCH_OUTPUT_DIR" \
+    --batch-metadata-output-dir "$BATCH_META_OUTPUT_DIR" \
+    --finalize-output-dir "$FINALIZE_OUTPUT_DIR" \
+    --batch-count "$BATCH_COUNT" \
+    --batch-remainder "$batch_remainder" \
+    --batch-id "$batch_id" \
+    --condition-chunk-size "$CONDITION_PERSON_CHUNK_SIZE" \
+    --procedure-chunk-size "$PROCEDURE_PERSON_CHUNK_SIZE" \
+    --measurement-chunk-size "$MEASUREMENT_PERSON_CHUNK_SIZE" \
+    --drug-chunk-size "$DRUG_PERSON_CHUNK_SIZE" \
+    --observation-chunk-size "$OBSERVATION_PERSON_CHUNK_SIZE" \
+    --source-table "$selected_source_table" \
+    --chunk-id "$selected_chunk_id"
 }
 
 run_phase() {
@@ -815,4 +681,3 @@ log "build_cdm completed successfully"
 log "End: $(date --iso-8601=seconds)"
 log "Elapsed seconds: $((END_EPOCH - START_EPOCH))"
 log "Final output: $DB_FILE (bytes=$(file_bytes "$DB_FILE"))"
-

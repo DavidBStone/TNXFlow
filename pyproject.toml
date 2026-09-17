@@ -1,0 +1,17 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "trinetx-etl-sql-renderer"
+version = "0.1.0"
+description = "Internal SQL renderers for the TriNetX-to-OMOP ETL pipeline"
+requires-python = ">=3.10"
+dependencies = []
+
+[project.scripts]
+etl-sql-render = "etl_sql_renderer.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["etl_sql_renderer*"]
+

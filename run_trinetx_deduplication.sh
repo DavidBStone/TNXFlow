@@ -8,6 +8,7 @@ set -euo pipefail
 # Applies TriNetX encounter and clinical-record deduplication rules.
 [[ $# -eq 0 ]] || { echo "This wrapper accepts no command-line arguments; run it through Nextflow." >&2; exit 2; }
 
+RENDERER_ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 TNX_DIR="${TNX_DIR:?Set TNX_DIR through Nextflow}"
 DUPCHECK_DB="$TNX_DIR/trinetx_duplicate_check.duckdb"
 DB_FILE="$TNX_DIR/deduplication.duckdb"
@@ -110,6 +111,8 @@ validate_inputs() {
   done
   [[ -x "$DUCKDB_BIN" ]] || { echo "DuckDB binary is missing or not executable: $DUCKDB_BIN" >&2; exit 2; }
   command -v python3 >/dev/null 2>&1 || { echo "Python 3 not found" >&2; exit 2; }
+  python3 -c 'import sys; raise SystemExit(sys.version_info < (3, 10))' || { echo "Python 3.10 or newer is required: $(python3 --version 2>&1)" >&2; exit 2; }
+  [[ -f "$RENDERER_ROOT/etl_sql_renderer/__main__.py" ]] || { echo "SQL renderer package not found beneath: $RENDERER_ROOT" >&2; exit 2; }
   [[ -x /usr/bin/time ]] || { echo "Required executable not found: /usr/bin/time" >&2; exit 2; }
   [[ -d "$TNX_DIR" ]] || { echo "Missing TNX_DIR: $TNX_DIR" >&2; exit 2; }
   [[ -f "$SQL_FILE" ]] || { echo "Missing SQL file: $SQL_FILE" >&2; exit 2; }
@@ -164,161 +167,25 @@ render_sql() {
   local domain_db
   domain_db=$(domain_db_path "$domain")
 
-  python3 - "$SQL_FILE" "$out_sql" "$phase" "$threads" "$mem_limit" "$phase_temp_dir" \
-    "$TNX_DIR" "$DUPCHECK_DB" "$domain_db" "$domain" \
-    "$STAGE_DB" "$duplicate_count" \
-    "$(duplicate_count_db_path lab)" "$(duplicate_count_db_path procedure)" \
-    "$(duplicate_count_db_path diagnosis)" "$(duplicate_count_db_path vitals)" \
-    "$(duplicate_count_db_path medication)" <<'PY_RENDER'
-import re
-import sys
-from pathlib import Path
-
-(
-    template_path,
-    out_path,
-    phase,
-    threads,
-    mem_limit,
-    temp_dir,
-    tnx_dir,
-    dupcheck_db,
-    domain_db,
-    domain_name,
-    stage_db,
-    duplicate_count_name,
-    lab_duplicate_count_db,
-    procedure_duplicate_count_db,
-    diagnosis_duplicate_count_db,
-    vitals_duplicate_count_db,
-    medication_duplicate_count_db,
-) = sys.argv[1:]
-
-text = Path(template_path).read_text()
-
-markers = {
-    "common_end": "-- >>> COMMON END",
-    "duplicate_counts_start": "-- >>> DUPLICATE COUNTS START",
-    "consolidate_start": "-- >>> CONSOLIDATE START",
-    "prep_start": "-- >>> PREP START",
-    "map_start": "-- >>> MAP START",
-    "domain_start": "-- >>> DOMAIN START",
-    "merge_start": "-- >>> MERGE START",
-    "finalize_start": "-- >>> FINALIZE START",
-}
-
-for marker in markers.values():
-    if marker not in text:
-        raise SystemExit(f"SQL template is missing marker {marker}")
-
-common = text[: text.index(markers["common_end"]) + len(markers["common_end"])]
-duplicate_counts = text[text.index(markers["duplicate_counts_start"]): text.index(markers["consolidate_start"])]
-consolidate = text[text.index(markers["consolidate_start"]): text.index(markers["prep_start"])]
-prep = text[text.index(markers["prep_start"]): text.index(markers["map_start"])]
-map_phase = text[text.index(markers["map_start"]): text.index(markers["domain_start"])]
-domain_phase = text[text.index(markers["domain_start"]): text.index(markers["merge_start"])]
-merge_phase = text[text.index(markers["merge_start"]): text.index(markers["finalize_start"])]
-finalize = text[text.index(markers["finalize_start"]):]
-
-phase_map = {
-    "duplicate_counts": duplicate_counts,
-    "consolidate": consolidate,
-    "prep": prep,
-    "map": map_phase,
-    "domain": domain_phase,
-    "merge": merge_phase,
-    "finalize": finalize,
-}
-if phase not in phase_map:
-    raise SystemExit(f"Unknown SQL phase {phase}")
-
-domains = {
-    "lab_result": {
-        "parquet": "lab_result.parquet",
-        "map": "lab_result_rewrite_map",
-        "dedup": "lab_result_dedup",
-        "date_col": "date",
-    },
-    "medication_drug": {
-        "parquet": "medication_drug.parquet",
-        "map": "medication_drug_rewrite_map",
-        "dedup": "medication_drug_dedup",
-        "date_col": "start_date",
-    },
-    "medication_ingredient": {
-        "parquet": "medication_ingredient.parquet",
-        "map": "medication_ingredient_rewrite_map",
-        "dedup": "medication_ingredient_dedup",
-        "date_col": "start_date",
-    },
-    "vitals": {
-        "parquet": "vitals_signs.parquet",
-        "map": "vitals_rewrite_map",
-        "dedup": "vitals_dedup",
-        "date_col": "date",
-    },
-    "diagnosis": {
-        "parquet": "diagnosis.parquet",
-        "map": "diagnosis_rewrite_map",
-        "dedup": "diagnosis_dedup",
-        "date_col": "date",
-    },
-    "procedure": {
-        "parquet": "procedure.parquet",
-        "map": "procedure_rewrite_map",
-        "dedup": "procedure_dedup",
-        "date_col": "date",
-    },
-}
-if domain_name not in domains:
-    raise SystemExit(f"Unsupported domain {domain_name}")
-domain = domains[domain_name]
-
-duplicate_count_defs = {
-    "lab": ("type_2_lab_counts", "['duplicate_group_id', 'patient_id', 'encounter_id', 'start_date', 'total_count', 'date_matched_row_count', 'lab_result_has_rows']"),
-    "procedure": ("type_2_procedure_counts", "['duplicate_group_id', 'patient_id', 'encounter_id', 'start_date', 'total_count', 'date_matched_row_count', 'procedure_has_rows']"),
-    "diagnosis": ("type_2_diagnosis_counts", "['duplicate_group_id', 'patient_id', 'encounter_id', 'start_date', 'total_count', 'date_matched_row_count', 'diagnosis_has_rows']"),
-    "vitals": ("type_2_vitals_counts", "['duplicate_group_id', 'patient_id', 'encounter_id', 'start_date', 'total_count', 'date_matched_row_count', 'vitals_has_rows']"),
-    "medication": ("type_2_medication_counts", "['duplicate_group_id', 'patient_id', 'encounter_id', 'start_date', 'total_count', 'date_matched_row_count', 'medication_drug_has_rows', 'medication_ingredient_has_rows']"),
-}
-if duplicate_count_name not in duplicate_count_defs:
-    raise SystemExit(f"Unsupported duplicate-count domain {duplicate_count_name}")
-
-sql = common + "\n\n" + phase_map[phase]
-
-def sql_quote(value: str) -> str:
-    return value.replace("'", "''")
-
-def replace_one(pattern: str, replacement: str, label: str) -> None:
-    global sql
-    sql, count = re.subn(pattern, lambda _: replacement, sql, flags=re.MULTILINE)
-    if count != 1:
-        raise SystemExit(f"Expected exactly 1 {label} setting in rendered SQL, found {count}")
-
-replace_one(r"^PRAGMA\s+threads\s*=.*;$", f"PRAGMA threads = {int(threads)};", "PRAGMA threads")
-replace_one(r"^PRAGMA\s+memory_limit\s*=.*;$", f"PRAGMA memory_limit = '{sql_quote(mem_limit)}';", "PRAGMA memory_limit")
-replace_one(r"^PRAGMA\s+temp_directory\s*=.*;$", f"PRAGMA temp_directory = '{sql_quote(temp_dir)}';", "PRAGMA temp_directory")
-replace_one(r"^SET\s+VARIABLE\s+tnx_dir\s*=.*;$", f"SET VARIABLE tnx_dir = '{sql_quote(tnx_dir)}';", "SET VARIABLE tnx_dir")
-
-sql = sql.replace("__DUPCHECK_DB__", sql_quote(dupcheck_db))
-sql = sql.replace("__STAGE_DB__", sql_quote(stage_db))
-sql = sql.replace("__DOMAIN_DB__", sql_quote(domain_db))
-sql = sql.replace("__DOMAIN_NAME__", domain_name)
-sql = sql.replace("__DOMAIN_PARQUET__", domain["parquet"])
-sql = sql.replace("__DOMAIN_MAP__", domain["map"])
-sql = sql.replace("__DOMAIN_DEDUP__", domain["dedup"])
-sql = sql.replace("__DOMAIN_DATE_COL__", domain["date_col"])
-sql = sql.replace("__DUPLICATE_COUNT_NAME__", duplicate_count_name)
-sql = sql.replace("__DUPLICATE_COUNT_TABLE__", duplicate_count_defs[duplicate_count_name][0])
-sql = sql.replace("__DUPLICATE_COUNT_COLUMNS__", duplicate_count_defs[duplicate_count_name][1])
-sql = sql.replace("__LAB_DUPLICATE_COUNT_DB__", sql_quote(lab_duplicate_count_db))
-sql = sql.replace("__PROCEDURE_DUPLICATE_COUNT_DB__", sql_quote(procedure_duplicate_count_db))
-sql = sql.replace("__DIAGNOSIS_DUPLICATE_COUNT_DB__", sql_quote(diagnosis_duplicate_count_db))
-sql = sql.replace("__VITALS_DUPLICATE_COUNT_DB__", sql_quote(vitals_duplicate_count_db))
-sql = sql.replace("__MEDICATION_DUPLICATE_COUNT_DB__", sql_quote(medication_duplicate_count_db))
-
-Path(out_path).write_text(sql)
-PY_RENDER
+  PYTHONPATH="$RENDERER_ROOT${PYTHONPATH:+:$PYTHONPATH}" \
+    python3 -m etl_sql_renderer deduplication \
+    --template "$SQL_FILE" \
+    --output "$out_sql" \
+    --phase "$phase" \
+    --threads "$threads" \
+    --memory-limit "$mem_limit" \
+    --temp-dir "$phase_temp_dir" \
+    --tnx-dir "$TNX_DIR" \
+    --duplicate-check-db "$DUPCHECK_DB" \
+    --stage-db "$STAGE_DB" \
+    --domain "$domain" \
+    --domain-db "$domain_db" \
+    --duplicate-count-domain "$duplicate_count" \
+    --lab-count-db "$(duplicate_count_db_path lab)" \
+    --procedure-count-db "$(duplicate_count_db_path procedure)" \
+    --diagnosis-count-db "$(duplicate_count_db_path diagnosis)" \
+    --vitals-count-db "$(duplicate_count_db_path vitals)" \
+    --medication-count-db "$(duplicate_count_db_path medication)"
 }
 
 run_duckdb_phase() {
@@ -544,7 +411,10 @@ cleanup() {
 validate_run_root
 rm -rf "$RUN_ROOT"
 rm -f "$WORK_DB_FILE" "$WORK_DB_FILE.wal"
-trap cleanup EXIT INT TERM HUP
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
 mkdir -p "$LOG_DIR" "$PHASE_SQL_DIR" "$DUCKDB_TEMP_DIR" "$WORKDIR" "$DOMAIN_DB_DIR" "$DUPLICATE_COUNT_DB_DIR" "$(dirname "$DB_FILE")" "$(dirname "$STAGE_DB")" "$TEMP_BASE"
 
 ###############################################################################
@@ -622,4 +492,3 @@ log "TriNetX deduplication completed successfully"
 log "End: $(date --iso-8601=seconds)"
 log "Elapsed seconds: $((END_EPOCH - START_EPOCH))"
 log "Final output: $DB_FILE (bytes=$(file_bytes "$DB_FILE"))"
-

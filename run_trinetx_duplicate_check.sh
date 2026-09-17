@@ -8,6 +8,7 @@ set -euo pipefail
 # Detects duplicate TriNetX encounters and counts linked clinical records.
 [[ $# -eq 0 ]] || { echo "This wrapper accepts no command-line arguments; run it through Nextflow." >&2; exit 2; }
 
+RENDERER_ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 TNX_DIR="${TNX_DIR:?Set TNX_DIR through Nextflow}"
 THREADS="${THREADS:-48}"
 MEM_LIMIT="${MEM_LIMIT:-460GB}"
@@ -47,7 +48,10 @@ cleanup() {
   rm -rf -- "$TEMP_DIR"
   exit "$status"
 }
-trap cleanup EXIT INT TERM HUP
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
 
 ###############################################################################
 # Input and requirement validation
@@ -56,6 +60,8 @@ trap cleanup EXIT INT TERM HUP
 [[ -f "$DUCKDB_BIN" ]] || { echo "DuckDB binary not found: $DUCKDB_BIN" >&2; exit 2; }
 [[ -x "$DUCKDB_BIN" ]] || { echo "DuckDB binary is not executable: $DUCKDB_BIN" >&2; exit 2; }
 command -v python3 >/dev/null 2>&1 || { echo "Python 3 not found" >&2; exit 2; }
+python3 -c 'import sys; raise SystemExit(sys.version_info < (3, 10))' || { echo "Python 3.10 or newer is required: $(python3 --version 2>&1)" >&2; exit 2; }
+[[ -f "$RENDERER_ROOT/etl_sql_renderer/__main__.py" ]] || { echo "SQL renderer package not found beneath: $RENDERER_ROOT" >&2; exit 2; }
 [[ -x /usr/bin/time ]] || { echo "Required executable not found: /usr/bin/time" >&2; exit 2; }
 [[ -d "$TNX_DIR" ]] || { echo "Missing TNX_DIR: $TNX_DIR" >&2; exit 2; }
 [[ -f "$SQL_FILE" ]] || { echo "Missing SQL file: $SQL_FILE" >&2; exit 2; }
@@ -73,35 +79,14 @@ done
 
 cp "$SQL_FILE" "$RENDERED_SQL"
 
-python3 - "$RENDERED_SQL" "$THREADS" "$MEM_LIMIT" "$TEMP_DIR" "$TNX_DIR" <<'PY'
-import re
-import sys
-from pathlib import Path
-
-
-def sql_quote(value: str) -> str:
-    return value.replace("'", "''")
-
-
-path, threads, mem_limit, temp_dir, tnx_dir = sys.argv[1:]
-p = Path(path)
-s = p.read_text()
-
-
-def replace_one(pattern: str, replacement: str, label: str) -> None:
-    global s
-    s, count = re.subn(pattern, lambda _: replacement, s, flags=re.MULTILINE)
-    if count != 1:
-        raise SystemExit(f"Expected exactly 1 {label} setting in SQL template, found {count}")
-
-
-replace_one(r"^PRAGMA\s+threads\s*=.*;$", f"PRAGMA threads={threads};", "PRAGMA threads")
-replace_one(r"^PRAGMA\s+memory_limit\s*=.*;$", f"PRAGMA memory_limit='{sql_quote(mem_limit)}';", "PRAGMA memory_limit")
-replace_one(r"^PRAGMA\s+temp_directory\s*=.*;$", f"PRAGMA temp_directory='{sql_quote(temp_dir)}';", "PRAGMA temp_directory")
-replace_one(r"^SET\s+VARIABLE\s+tnx_dir\s*=.*;$", f"SET VARIABLE tnx_dir = '{sql_quote(tnx_dir)}';", "SET VARIABLE tnx_dir")
-
-p.write_text(s)
-PY
+PYTHONPATH="$RENDERER_ROOT${PYTHONPATH:+:$PYTHONPATH}" \
+  python3 -m etl_sql_renderer duplicate-check \
+  --template "$RENDERED_SQL" \
+  --output "$RENDERED_SQL" \
+  --threads "$THREADS" \
+  --memory-limit "$MEM_LIMIT" \
+  --temp-dir "$TEMP_DIR" \
+  --tnx-dir "$TNX_DIR"
 
 ###############################################################################
 # Run-configuration logging
@@ -178,4 +163,3 @@ END_EPOCH="$(date +%s)"
   echo "FINAL_OUTPUT           : $DB_FILE"
   echo "STATUS                 : success"
 } | tee -a "$LOG_FILE"
-

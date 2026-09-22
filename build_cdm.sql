@@ -69,6 +69,7 @@ PRAGMA memory_limit = '480GB';
 
 -- Runtime tuning: direct temporary spill files to fast NVMe scratch space.
 PRAGMA temp_directory = '__TEMP_DIR__';
+SET max_temp_directory_size = '__MAX_TEMP_SIZE__';
 
 -- Runtime tuning: allow DuckDB to reorder inserts internally for better
 -- execution efficiency because this ETL does not depend on insertion order.

@@ -22,6 +22,7 @@
 PRAGMA threads = 16;
 PRAGMA memory_limit = '460GB';
 PRAGMA temp_directory = '__TEMP_DIR__';
+SET max_temp_directory_size = '__MAX_TEMP_SIZE__';
 SET preserve_insertion_order = false;
 
 -- This variable centralizes the formatted TriNetX input directory so parquet

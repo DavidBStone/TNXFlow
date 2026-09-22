@@ -8,6 +8,11 @@ set -euo pipefail
 # Packages the CDM build as a standalone final OMOP DuckDB database.
 [[ $# -eq 0 ]] || { echo "This wrapper accepts no command-line arguments; run it through Nextflow." >&2; exit 2; }
 
+NUMACTL_BIN="${NUMACTL_BIN:?Set NUMACTL_BIN through Nextflow}"
+NUMA_NODES="${NUMA_NODES?Set NUMA_NODES through Nextflow}"
+PYTHON_BIN="${PYTHON_BIN:?Set PYTHON_BIN through Nextflow}"
+
+RENDERER_ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 STAMP="$(date +%F_%H%M%S)"
 START_EPOCH="$(date +%s)"
 RAW_DIR="${RAW_DIR:?Set RAW_DIR through Nextflow}"
@@ -19,13 +24,13 @@ SQL_FILE="${SQL_FILE:?Set SQL_FILE through Nextflow}"
 LOG_DIR="${LOG_DIR:?Set LOG_DIR through Nextflow}"
 DUCKDB_BIN="${DUCKDB_BIN:?Set DUCKDB_BIN through Nextflow}"
 
-THREADS="${THREADS:-48}"
-MEM_LIMIT="${MEM_LIMIT:-480GB}"
-MAX_TEMP_SIZE="${MAX_TEMP_SIZE:-3200GB}"
+THREADS="${THREADS:?Set THREADS through Nextflow}"
+MEM_LIMIT="${MEM_LIMIT:?Set MEM_LIMIT through Nextflow}"
+MAX_TEMP_SIZE="${MAX_TEMP_SIZE:?Set MAX_TEMP_SIZE through Nextflow}"
 TEMP_BASE="${TEMP_BASE:?Set TEMP_BASE through Nextflow}"
 TEMP_DIR="$TEMP_BASE/final_omop_${STAMP}_$$"
 
-NUMACTL="${NUMACTL:-1}"
+NUMACTL="${NUMACTL:?Set NUMACTL through Nextflow}"
 RUN_ID="${RUN_ID:-final_omop_${STAMP}_$$}"
 LOG_FILE="$LOG_DIR/final_omop_build_${STAMP}.log"
 
@@ -96,7 +101,9 @@ mkdir -p "$WORKDIR" "$DUCKDB_TEMP_DIR"
 ###############################################################################
 
 [[ -x "$DUCKDB_BIN" ]] || { echo "DuckDB binary is missing or not executable: $DUCKDB_BIN" >&2; exit 2; }
-command -v python3 >/dev/null 2>&1 || { echo "Python 3 not found" >&2; exit 2; }
+command -v "$PYTHON_BIN" >/dev/null 2>&1 || { echo "Python 3 not found" >&2; exit 2; }
+"$PYTHON_BIN" -c 'import sys; raise SystemExit(sys.version_info < (3, 10))' || { echo "Python 3.10 or newer is required: $("$PYTHON_BIN" --version 2>&1)" >&2; exit 2; }
+[[ -f "$RENDERER_ROOT/etl_sql_renderer/__main__.py" ]] || { echo "SQL renderer package not found beneath: $RENDERER_ROOT" >&2; exit 2; }
 [[ "$THREADS" =~ ^[1-9][0-9]*$ ]] || { echo "THREADS must be a positive integer" >&2; exit 2; }
 for path in "$RAW_DIR" "$VOCAB_DIR"; do
   [[ -d "$path" ]] || { echo "Missing input directory: $path" >&2; exit 2; }
@@ -119,46 +126,23 @@ fi
 # Execution staging
 ###############################################################################
 
-python3 - "$SQL_FILE" "$RENDERED_SQL" \
-  "$SRC_DB" "$RAW_DIR" "$VOCAB_DIR" "$OUT_DB" "$RUN_ID" \
-  "$THREADS" "$MEM_LIMIT" "$DUCKDB_TEMP_DIR" "$MAX_TEMP_SIZE" <<'PY'
-from pathlib import Path
-import sys
-
-template, output, src_db, raw_dir, vocab_dir, out_db, run_id, threads, mem_limit, temp_dir, max_temp_size = sys.argv[1:]
-
-def sql_quote(value: str) -> str:
-    return value.replace("'", "''")
-
-text = Path(template).read_text()
-replacements = {
-    "__SRC_DB__": sql_quote(src_db),
-    "__RAW_DIR__": sql_quote(raw_dir),
-    "__VOCAB_DIR__": sql_quote(vocab_dir),
-    "__OUT_DB__": sql_quote(out_db),
-    "__RUN_ID__": sql_quote(run_id),
-}
-for old, new in replacements.items():
-    text = text.replace(old, new)
-
-lines = []
-for line in text.splitlines():
-    if line.startswith("PRAGMA threads = "):
-        line = f"PRAGMA threads = {int(threads)};"
-    elif line.startswith("PRAGMA memory_limit = "):
-        line = f"PRAGMA memory_limit = '{sql_quote(mem_limit)}';"
-    elif line.startswith("PRAGMA temp_directory = "):
-        line = f"PRAGMA temp_directory = '{sql_quote(temp_dir)}';"
-    elif line.startswith("SET max_temp_directory_size = "):
-        line = f"SET max_temp_directory_size = '{sql_quote(max_temp_size)}';"
-    lines.append(line)
-
-Path(output).write_text("\n".join(lines) + "\n")
-PY
+PYTHONPATH="$RENDERER_ROOT${PYTHONPATH:+:$PYTHONPATH}" \
+  "$PYTHON_BIN" -m etl_sql_renderer final-omop-build \
+  --template "$SQL_FILE" \
+  --output "$RENDERED_SQL" \
+  --source-db "$SRC_DB" \
+  --raw-dir "$RAW_DIR" \
+  --vocab-dir "$VOCAB_DIR" \
+  --output-db "$OUT_DB" \
+  --run-id "$RUN_ID" \
+  --threads "$THREADS" \
+  --memory-limit "$MEM_LIMIT" \
+  --temp-dir "$DUCKDB_TEMP_DIR" \
+  --max-temp-size "$MAX_TEMP_SIZE"
 
 duckdb_cmd=("$DUCKDB_BIN" "$WORK_DB" -bail -f "$RENDERED_SQL")
-if [[ "$NUMACTL" == "1" ]] && command -v numactl >/dev/null 2>&1; then
-  duckdb_cmd=(numactl --interleave=all "${duckdb_cmd[@]}")
+if [[ "$NUMACTL" == "1" ]]; then
+  duckdb_cmd=("$NUMACTL_BIN" "--interleave=$NUMA_NODES" "${duckdb_cmd[@]}")
 fi
 
 ###############################################################################
@@ -223,4 +207,3 @@ log "Finished final OMOP packaging"
 log "elapsed_seconds=$(( now_epoch - START_EPOCH ))"
 log "output_db=$OUT_DB"
 log "output_db_gb=$(bytes_to_gb "$final_bytes")"
-

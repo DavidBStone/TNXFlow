@@ -10,6 +10,10 @@ set -euo pipefail
 
 [[ $# -eq 0 ]] || { echo "This wrapper accepts no command-line arguments; run it through Nextflow." >&2; exit 2; }
 
+NUMACTL_BIN="${NUMACTL_BIN:?Set NUMACTL_BIN through Nextflow}"
+NUMA_NODES="${NUMA_NODES?Set NUMA_NODES through Nextflow}"
+NUMACTL="${NUMACTL:?Set NUMACTL through Nextflow}"
+
 STAMP="$(date +%F_%H%M%S)"
 
 RAW_DIR="${RAW_DIR:?Set RAW_DIR through Nextflow}"
@@ -18,8 +22,13 @@ TEMP_BASE="${TEMP_BASE:?Set TEMP_BASE through Nextflow}"
 LOG_DIR="${LOG_DIR:?Set LOG_DIR through Nextflow}"
 LOG_FILE="$LOG_DIR/dedup_trinetx_${STAMP}.log"
 
-SORT_MEM="${SORT_MEM:-256G}"
-PARALLEL="${PARALLEL:-32}"
+SORT_MEM="${SORT_MEM:?Set SORT_MEM through Nextflow}"
+PARALLEL="${PARALLEL:?Set PARALLEL through Nextflow}"
+
+sort_cmd=(sort)
+if [[ "$NUMACTL" == "1" ]]; then
+  sort_cmd=("$NUMACTL_BIN" "--interleave=$NUMA_NODES" "${sort_cmd[@]}")
+fi
 
 CURRENT_TMPDIR=""
 CURRENT_TMP_OUT=""
@@ -114,7 +123,7 @@ for IN in "${INPUT_FILES[@]}"; do
 
   #Remove hashrow dupes
   tail -n +2 "$IN" \
-    | LC_ALL=C sort -u --parallel="$PARALLEL" -S "$SORT_MEM" -T "$TMPDIR" \
+    | LC_ALL=C "${sort_cmd[@]}" -u --parallel="$PARALLEL" -S "$SORT_MEM" -T "$TMPDIR" \
     >> "$TMP_OUT"
 
   #############################################################################

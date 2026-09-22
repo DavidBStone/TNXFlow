@@ -20,10 +20,6 @@ get_env <- function(name, default = NULL) {
   value
 }
 
-as_int_env <- function(name, default) {
-  value <- suppressWarnings(as.integer(get_env(name, as.character(default))))
-  if (is.na(value) || value < 1L) default else value
-}
 
 log_msg <- function(...) {
   cat(sprintf("[%s] %s\n", format(Sys.time(), "%Y-%m-%dT%H:%M:%S%z"), paste(..., collapse = "")))
@@ -40,10 +36,10 @@ cohort_schema <- get_env("COHORT_SCHEMA", "cohort")
 results_schema <- get_env("RESULTS_SCHEMA", "dqd_results")
 results_table <- get_env("RESULTS_TABLE", "dqdashboard_results")
 
-dqd_threads <- as_int_env("DQD_THREADS", 1L)
-duckdb_threads <- as_int_env("DUCKDB_THREADS", as_int_env("THREADS", 48L))
-memory_limit <- get_env("DUCKDB_MEMORY_LIMIT", get_env("MEM_LIMIT", "480GB"))
-max_temp_size <- get_env("DUCKDB_MAX_TEMP_SIZE", get_env("MAX_TEMP_SIZE", "3200GB"))
+dqd_threads <- as.integer(get_env("DQD_THREADS"))
+duckdb_threads <- as.integer(get_env("DUCKDB_THREADS"))
+memory_limit <- get_env("DUCKDB_MEMORY_LIMIT")
+max_temp_size <- get_env("DUCKDB_MAX_TEMP_SIZE")
 temp_dir <- get_env("TEMP_DIR")
 
 run_id <- get_env("RUN_ID", sprintf("dqd_%s_%s", stamp, Sys.getpid()))

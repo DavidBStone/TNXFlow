@@ -1,0 +1,65 @@
+# TriNetX ETL paths — active checkout layout.
+# Launch from the repository root: ./nextflow_etl/bin/run_nextflow.sh
+# All relative paths resolve against the original launch directory, NOT this file.
+# If launching elsewhere, replace these values with absolute paths.
+#
+# Values must be nonempty directory-path strings. Quote paths, including spaces.
+# Use absolute paths or ./relative/paths; do not use ~, $HOME, or ${...} expansion.
+# Input data and vocabulary files are NOT supplied by this configuration.
+# Output and temporary directories may be created after successful validation.
+#
+# This fixed file is loaded and validated by preflight before Nextflow starts.
+# No CLI path overrides or alternative parameter files are accepted.
+# Executable selection belongs in machine.yaml. SQL/wrapper/output basenames are
+# currently fixed by the pipeline, so they are documented below, not exposed as
+# unsupported filename parameters.
+
+config_version: 1
+
+# Installed sources for the current checkout. After the planned layout migration,
+# use project_dir=".", etl_dir="./bin", sql_dir="./sql", r_dir="./R".
+# project_dir must match the workflow installed with the launcher.
+project_dir: "./nextflow_etl"
+etl_dir: "."
+sql_dir: "."
+r_dir: "."
+
+# REQUIRED PREPARATION: place the TriNetX CSV export directly in ./raw,
+# or replace raw_dir with the directory containing your existing export.
+# ./raw is a proposed user-created input directory, not a bundled dataset.
+raw_dir: "./raw"
+
+# REQUIRED PREPARATION: place the required extracted OMOP vocabulary tables
+# directly in ./vocab, or replace this path with your vocabulary directory.
+vocab_dir: "./vocab"
+
+# Output children are relative to their logical parent. Changing output_root
+# therefore relocates the complete output tree. An absolute child path overrides
+# its parent; a different relative value changes its location beneath the parent.
+output_root: "./etl_output"
+dedup_csv_dir: "dedup"          # relative to output_root
+formatted_dir: "formatted"      # relative to output_root
+omop_dir: "OMOP"                # relative to output_root
+dqd_output_dir: "DQD"           # relative to omop_dir
+
+# Wrapper logs, workflow state, execution work, cache, and Nextflow logs.
+logs_dir: "logs"                         # relative to output_root
+nextflow_dir: "nextflow"                 # relative to output_root
+state_dir: "state"                       # relative to nextflow_dir
+nextflow_work_dir: "work"                # relative to nextflow_dir
+nextflow_cache_dir: ".nextflow"          # relative to nextflow_dir
+nextflow_logs_dir: "logs"                # relative to nextflow_dir
+
+# ETL scratch and DuckDB spill root, also inside the cloned repository by default.
+# May be moved to a separate scratch disk. Keep separate from inputs and outputs.
+# The launcher bootstrap uses TMPDIR (or /tmp) before this setting is resolved;
+# temp_dir controls stage scratch, not that bootstrap or Nextflow's work directory.
+temp_dir: "./tmp"
+
+# Fixed file placement in the current pipeline (reference only):
+# sql_dir: format_trinetx.sql, trinetx_duplicate_check.sql,
+#          trinetx_deduplication.sql, build_cdm.sql, final_omop_build.sql
+# r_dir:   omop_data_quality_check.R
+# formatted_dir: trinetx_duplicate_check.duckdb, deduplication.duckdb
+# omop_dir: cdm_build.duckdb, Trinetx_OMOP_final.duckdb
+# dqd_output_dir: run-specific DQD reports and duckdb_extensions/

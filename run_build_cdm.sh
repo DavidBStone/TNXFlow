@@ -8,6 +8,12 @@ set -euo pipefail
 # Builds OMOP CDM tables from deduplicated TriNetX data and vocabularies.
 [[ $# -eq 0 ]] || { echo "This wrapper accepts no command-line arguments; run it through Nextflow." >&2; exit 2; }
 
+NUMACTL_BIN="${NUMACTL_BIN:?Set NUMACTL_BIN through Nextflow}"
+NUMA_NODES="${NUMA_NODES?Set NUMA_NODES through Nextflow}"
+PYTHON_BIN="${PYTHON_BIN:?Set PYTHON_BIN through Nextflow}"
+TIME_BIN="${TIME_BIN:?Set TIME_BIN through Nextflow}"
+
+RENDERER_ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 STAMP="$(date +%F_%H%M%S)"
 START_EPOCH="$(date +%s)"
 TNX_DIR="${TNX_DIR:?Set TNX_DIR through Nextflow}"
@@ -18,27 +24,43 @@ DB_FILE="$OUT_DIR/cdm_build.duckdb"
 SQL_FILE="${SQL_FILE:?Set SQL_FILE through Nextflow}"
 LOG_DIR="${LOG_DIR:?Set LOG_DIR through Nextflow}"
 DUCKDB_BIN="${DUCKDB_BIN:?Set DUCKDB_BIN through Nextflow}"
-THREADS="${THREADS:-6}"
-MEM_LIMIT="${MEM_LIMIT:-480GB}"
+THREADS="${THREADS:?Set THREADS through Nextflow}"
+MEM_LIMIT="${MEM_LIMIT:?Set MEM_LIMIT through Nextflow}"
 TEMP_BASE="${TEMP_BASE:?Set TEMP_BASE through Nextflow}"
 TEMP_DIR="$TEMP_BASE"
-NUMACTL="${NUMACTL:-1}"
-LOG_DUCKDB_OUTPUT="${LOG_DUCKDB_OUTPUT:-0}"
-BATCH_COUNT="${BATCH_COUNT:-64}"
-PARALLEL_BATCH_JOBS="${PARALLEL_BATCH_JOBS:-8}"
-FINALIZE_THREADS="${FINALIZE_THREADS:-6}"
-FINALIZE_WORKER_MEM_LIMIT="${FINALIZE_WORKER_MEM_LIMIT:-60GB}"
-FINALIZE_PARALLEL_JOBS="${FINALIZE_PARALLEL_JOBS:-8}"
-FINALIZE_CONDITION_PARALLEL_JOBS="${FINALIZE_CONDITION_PARALLEL_JOBS:-$FINALIZE_PARALLEL_JOBS}"
-FINALIZE_PROCEDURE_PARALLEL_JOBS="${FINALIZE_PROCEDURE_PARALLEL_JOBS:-$FINALIZE_PARALLEL_JOBS}"
-FINALIZE_MEASUREMENT_PARALLEL_JOBS="${FINALIZE_MEASUREMENT_PARALLEL_JOBS:-6}"
-FINALIZE_DRUG_PARALLEL_JOBS="${FINALIZE_DRUG_PARALLEL_JOBS:-6}"
-FINALIZE_OBSERVATION_PARALLEL_JOBS="${FINALIZE_OBSERVATION_PARALLEL_JOBS:-$FINALIZE_PARALLEL_JOBS}"
-CONDITION_PERSON_CHUNK_SIZE="${CONDITION_PERSON_CHUNK_SIZE:-500000}"
-PROCEDURE_PERSON_CHUNK_SIZE="${PROCEDURE_PERSON_CHUNK_SIZE:-500000}"
-MEASUREMENT_PERSON_CHUNK_SIZE="${MEASUREMENT_PERSON_CHUNK_SIZE:-500000}"
-DRUG_PERSON_CHUNK_SIZE="${DRUG_PERSON_CHUNK_SIZE:-500000}"
-OBSERVATION_PERSON_CHUNK_SIZE="${OBSERVATION_PERSON_CHUNK_SIZE:-500000}"
+NUMACTL="${NUMACTL:?Set NUMACTL through Nextflow}"
+LOG_DUCKDB_OUTPUT="${LOG_DUCKDB_OUTPUT:?Set LOG_DUCKDB_OUTPUT through Nextflow}"
+BATCH_COUNT="${BATCH_COUNT:?Set BATCH_COUNT through Nextflow}"
+PARALLEL_BATCH_JOBS="${PARALLEL_BATCH_JOBS:?Set PARALLEL_BATCH_JOBS through Nextflow}"
+FINALIZE_CONDITION_PARALLEL_JOBS="${FINALIZE_CONDITION_PARALLEL_JOBS:?Set FINALIZE_CONDITION_PARALLEL_JOBS through Nextflow}"
+FINALIZE_PROCEDURE_PARALLEL_JOBS="${FINALIZE_PROCEDURE_PARALLEL_JOBS:?Set FINALIZE_PROCEDURE_PARALLEL_JOBS through Nextflow}"
+FINALIZE_MEASUREMENT_PARALLEL_JOBS="${FINALIZE_MEASUREMENT_PARALLEL_JOBS:?Set FINALIZE_MEASUREMENT_PARALLEL_JOBS through Nextflow}"
+FINALIZE_DRUG_PARALLEL_JOBS="${FINALIZE_DRUG_PARALLEL_JOBS:?Set FINALIZE_DRUG_PARALLEL_JOBS through Nextflow}"
+FINALIZE_OBSERVATION_PARALLEL_JOBS="${FINALIZE_OBSERVATION_PARALLEL_JOBS:?Set FINALIZE_OBSERVATION_PARALLEL_JOBS through Nextflow}"
+CONDITION_PERSON_CHUNK_SIZE="${CONDITION_PERSON_CHUNK_SIZE:?Set CONDITION_PERSON_CHUNK_SIZE through Nextflow}"
+PROCEDURE_PERSON_CHUNK_SIZE="${PROCEDURE_PERSON_CHUNK_SIZE:?Set PROCEDURE_PERSON_CHUNK_SIZE through Nextflow}"
+MEASUREMENT_PERSON_CHUNK_SIZE="${MEASUREMENT_PERSON_CHUNK_SIZE:?Set MEASUREMENT_PERSON_CHUNK_SIZE through Nextflow}"
+DRUG_PERSON_CHUNK_SIZE="${DRUG_PERSON_CHUNK_SIZE:?Set DRUG_PERSON_CHUNK_SIZE through Nextflow}"
+OBSERVATION_PERSON_CHUNK_SIZE="${OBSERVATION_PERSON_CHUNK_SIZE:?Set OBSERVATION_PERSON_CHUNK_SIZE through Nextflow}"
+MAX_TEMP_SIZE="${MAX_TEMP_SIZE:?Set MAX_TEMP_SIZE through Nextflow}"
+BATCH_THREADS="${BATCH_THREADS:?Set BATCH_THREADS through Nextflow}"
+BATCH_MEM_LIMIT="${BATCH_MEM_LIMIT:?Set BATCH_MEM_LIMIT through Nextflow}"
+BATCH_MAX_TEMP_SIZE="${BATCH_MAX_TEMP_SIZE:?Set BATCH_MAX_TEMP_SIZE through Nextflow}"
+FINALIZE_CONDITION_THREADS="${FINALIZE_CONDITION_THREADS:?Set FINALIZE_CONDITION_THREADS through Nextflow}"
+FINALIZE_CONDITION_MEM_LIMIT="${FINALIZE_CONDITION_MEM_LIMIT:?Set FINALIZE_CONDITION_MEM_LIMIT through Nextflow}"
+FINALIZE_CONDITION_MAX_TEMP_SIZE="${FINALIZE_CONDITION_MAX_TEMP_SIZE:?Set FINALIZE_CONDITION_MAX_TEMP_SIZE through Nextflow}"
+FINALIZE_PROCEDURE_THREADS="${FINALIZE_PROCEDURE_THREADS:?Set FINALIZE_PROCEDURE_THREADS through Nextflow}"
+FINALIZE_PROCEDURE_MEM_LIMIT="${FINALIZE_PROCEDURE_MEM_LIMIT:?Set FINALIZE_PROCEDURE_MEM_LIMIT through Nextflow}"
+FINALIZE_PROCEDURE_MAX_TEMP_SIZE="${FINALIZE_PROCEDURE_MAX_TEMP_SIZE:?Set FINALIZE_PROCEDURE_MAX_TEMP_SIZE through Nextflow}"
+FINALIZE_MEASUREMENT_THREADS="${FINALIZE_MEASUREMENT_THREADS:?Set FINALIZE_MEASUREMENT_THREADS through Nextflow}"
+FINALIZE_MEASUREMENT_MEM_LIMIT="${FINALIZE_MEASUREMENT_MEM_LIMIT:?Set FINALIZE_MEASUREMENT_MEM_LIMIT through Nextflow}"
+FINALIZE_MEASUREMENT_MAX_TEMP_SIZE="${FINALIZE_MEASUREMENT_MAX_TEMP_SIZE:?Set FINALIZE_MEASUREMENT_MAX_TEMP_SIZE through Nextflow}"
+FINALIZE_DRUG_THREADS="${FINALIZE_DRUG_THREADS:?Set FINALIZE_DRUG_THREADS through Nextflow}"
+FINALIZE_DRUG_MEM_LIMIT="${FINALIZE_DRUG_MEM_LIMIT:?Set FINALIZE_DRUG_MEM_LIMIT through Nextflow}"
+FINALIZE_DRUG_MAX_TEMP_SIZE="${FINALIZE_DRUG_MAX_TEMP_SIZE:?Set FINALIZE_DRUG_MAX_TEMP_SIZE through Nextflow}"
+FINALIZE_OBSERVATION_THREADS="${FINALIZE_OBSERVATION_THREADS:?Set FINALIZE_OBSERVATION_THREADS through Nextflow}"
+FINALIZE_OBSERVATION_MEM_LIMIT="${FINALIZE_OBSERVATION_MEM_LIMIT:?Set FINALIZE_OBSERVATION_MEM_LIMIT through Nextflow}"
+FINALIZE_OBSERVATION_MAX_TEMP_SIZE="${FINALIZE_OBSERVATION_MAX_TEMP_SIZE:?Set FINALIZE_OBSERVATION_MAX_TEMP_SIZE through Nextflow}"
 MAIN_BASHPID=$BASHPID
 
 ###############################################################################
@@ -145,20 +167,31 @@ mkdir -p \
   "$BATCH_META_OUTPUT_DIR/batch_emitted_row_counts" \
   "$BATCH_META_OUTPUT_DIR/batch_standard_mapped_row_counts"
 
+# Resource settings for metadata queries and checkpoints outside rendered SQL.
+query_cmd=("$DUCKDB_BIN" -cmd "SET threads = $THREADS;
+SET memory_limit = '$MEM_LIMIT';
+SET max_temp_directory_size = '$MAX_TEMP_SIZE';
+SET temp_directory = '${DUCKDB_TEMP_DIR//\'/\'\'}';")
+if [[ "$NUMACTL" == "1" ]]; then
+  query_cmd=("$NUMACTL_BIN" "--interleave=$NUMA_NODES" "${query_cmd[@]}")
+fi
+
 ###############################################################################
 # Input and requirement validation
 ###############################################################################
 
 [[ -x "$DUCKDB_BIN" ]] || { echo "DuckDB binary is missing or not executable: $DUCKDB_BIN" >&2; exit 2; }
-command -v python3 >/dev/null 2>&1 || { echo "Python 3 not found" >&2; exit 2; }
-[[ -x /usr/bin/time ]] || { echo "Required executable not found: /usr/bin/time" >&2; exit 2; }
+command -v "$PYTHON_BIN" >/dev/null 2>&1 || { echo "Python 3 not found" >&2; exit 2; }
+"$PYTHON_BIN" -c 'import sys; raise SystemExit(sys.version_info < (3, 10))' || { echo "Python 3.10 or newer is required: $("$PYTHON_BIN" --version 2>&1)" >&2; exit 2; }
+[[ -f "$RENDERER_ROOT/etl_sql_renderer/__main__.py" ]] || { echo "SQL renderer package not found beneath: $RENDERER_ROOT" >&2; exit 2; }
+[[ -x "$TIME_BIN" ]] || { echo "Required executable not found: $TIME_BIN" >&2; exit 2; }
 [[ -d "$TNX_DIR" ]] || { echo "Missing TNX_DIR: $TNX_DIR" >&2; exit 2; }
 [[ -f "$SRC_DB" ]] || { echo "Missing SRC_DB: $SRC_DB" >&2; exit 2; }
 [[ -d "$VOCAB_DIR" ]] || { echo "Missing VOCAB_DIR: $VOCAB_DIR" >&2; exit 2; }
 [[ -f "$SQL_FILE" ]] || { echo "Missing SQL_FILE: $SQL_FILE" >&2; exit 2; }
 for name in \
-  THREADS BATCH_COUNT PARALLEL_BATCH_JOBS FINALIZE_THREADS \
-  FINALIZE_PARALLEL_JOBS FINALIZE_CONDITION_PARALLEL_JOBS \
+  THREADS BATCH_COUNT PARALLEL_BATCH_JOBS \
+  FINALIZE_CONDITION_PARALLEL_JOBS \
   FINALIZE_PROCEDURE_PARALLEL_JOBS FINALIZE_MEASUREMENT_PARALLEL_JOBS \
   FINALIZE_DRUG_PARALLEL_JOBS FINALIZE_OBSERVATION_PARALLEL_JOBS \
   CONDITION_PERSON_CHUNK_SIZE PROCEDURE_PERSON_CHUNK_SIZE \
@@ -169,7 +202,7 @@ do
 done
 [[ "$LOG_DUCKDB_OUTPUT" == "0" || "$LOG_DUCKDB_OUTPUT" == "1" ]] || { echo "LOG_DUCKDB_OUTPUT must be 0 or 1" >&2; exit 2; }
 
-"$DUCKDB_BIN" -readonly "$SRC_DB" -c "
+"${query_cmd[@]}" -readonly "$SRC_DB" -c "
 SELECT CASE
   WHEN EXISTS (
     SELECT 1
@@ -196,170 +229,35 @@ render_phase_sql() {
   local phase_threads=${7:-$THREADS}
   local phase_mem_limit=${8:-$MEM_LIMIT}
   local phase_temp_dir=${9:-$DUCKDB_TEMP_DIR}
+  local phase_max_temp_size=${10:-$MAX_TEMP_SIZE}
 
   mkdir -p "$phase_temp_dir"
-  python3 - "$SQL_FILE" "$output_sql" "$phase" "$phase_threads" "$phase_mem_limit" "$phase_temp_dir" "$PARTITION_DB_FILE" "$BATCH_OUTPUT_DIR" "$BATCH_META_OUTPUT_DIR" "$FINALIZE_OUTPUT_DIR" "$TNX_DIR" "$SRC_DB" "$VOCAB_DIR" "$BATCH_COUNT" "$batch_remainder" "$batch_id" "$CONDITION_PERSON_CHUNK_SIZE" "$PROCEDURE_PERSON_CHUNK_SIZE" "$MEASUREMENT_PERSON_CHUNK_SIZE" "$DRUG_PERSON_CHUNK_SIZE" "$OBSERVATION_PERSON_CHUNK_SIZE" "$selected_source_table" "$selected_chunk_id" <<'PY'
-import re
-import sys
-from pathlib import Path
-
-def sql_quote(value: str) -> str:
-    return value.replace("'", "''")
-
-(
-    template_path,
-    output_path,
-    phase,
-    threads,
-    mem_limit,
-    temp_dir,
-    partition_db,
-    batch_output_dir,
-    batch_meta_output_dir,
-    finalize_output_dir,
-    tnx_dir,
-    src_db,
-    vocab_dir,
-    batch_count,
-    batch_remainder,
-    batch_id,
-    condition_chunk_size,
-    procedure_chunk_size,
-    measurement_chunk_size,
-    drug_chunk_size,
-    observation_chunk_size,
-    selected_source_table,
-    selected_chunk_id,
-) = sys.argv[1:]
-
-s = Path(template_path).read_text()
-common_marker = '-- >>> COMMON END'
-prep_marker = '-- >>> PREP START'
-partition_marker = '-- >>> PARTITION START'
-batch_marker = '-- >>> BATCH START'
-merge_marker = '-- >>> MERGE BATCH META START'
-finalize_marker = '-- >>> FINALIZE START'
-
-try:
-    common_ix = s.index(common_marker)
-    prep_ix = s.index(prep_marker)
-    partition_ix = s.index(partition_marker)
-    batch_ix = s.index(batch_marker)
-    merge_ix = s.index(merge_marker)
-    finalize_ix = s.index(finalize_marker)
-except ValueError as exc:
-    raise SystemExit(f"Missing batching marker in SQL template: {exc}")
-
-common = s[:common_ix]
-prep_prelude = s[common_ix:prep_ix]
-prep = s[prep_ix:partition_ix]
-partition = s[partition_ix:batch_ix]
-batch = s[batch_ix:merge_ix]
-merge_batch_meta = s[merge_ix:finalize_ix]
-finalize = s[finalize_ix:]
-
-finalize_markers = {
-    "condition_plan": "-- >>> FINALIZE CONDITION PLAN START",
-    "condition_chunk": "-- >>> FINALIZE CONDITION CHUNK START",
-    "condition_assemble": "-- >>> FINALIZE CONDITION ASSEMBLE START",
-    "procedure_plan": "-- >>> FINALIZE PROCEDURE PLAN START",
-    "procedure_chunk": "-- >>> FINALIZE PROCEDURE CHUNK START",
-    "procedure_assemble": "-- >>> FINALIZE PROCEDURE ASSEMBLE START",
-    "measurement_plan": "-- >>> FINALIZE MEASUREMENT PLAN START",
-    "measurement_chunk": "-- >>> FINALIZE MEASUREMENT CHUNK START",
-    "measurement_cleanup": "-- >>> FINALIZE MEASUREMENT CLEANUP START",
-    "drug_plan": "-- >>> FINALIZE DRUG PLAN START",
-    "drug_chunk": "-- >>> FINALIZE DRUG CHUNK START",
-    "drug_cleanup": "-- >>> FINALIZE DRUG CLEANUP START",
-    "device": "-- >>> FINALIZE DEVICE START",
-    "observation_plan": "-- >>> FINALIZE OBSERVATION PLAN START",
-    "observation_chunk": "-- >>> FINALIZE OBSERVATION CHUNK START",
-    "observation_cleanup": "-- >>> FINALIZE OBSERVATION CLEANUP START",
-    "death": "-- >>> FINALIZE DEATH START",
-    "episode": "-- >>> FINALIZE EPISODE START",
-    "episode_event": "-- >>> FINALIZE EPISODE EVENT START",
-    "summary": "-- >>> FINALIZE SUMMARY START",
-}
-
-phase_map = {
-    "prep": common + prep_prelude + prep,
-    "partition": common + partition,
-    "batch": common + batch,
-    "merge_batch_meta": common + merge_batch_meta,
-}
-
-if phase in finalize_markers or phase == "tail":
-    ordered = list(finalize_markers.items())
-    starts = []
-    for name, marker in ordered:
-        try:
-            starts.append((name, finalize.index(marker)))
-        except ValueError as exc:
-            raise SystemExit(f"Missing finalize marker {marker}: {exc}")
-    starts.sort(key=lambda item: item[1])
-    finalize_prelude = finalize[:starts[0][1]]
-    spans = {}
-    for idx, (name, start_ix) in enumerate(starts):
-        end_ix = len(finalize) if idx == len(starts) - 1 else starts[idx + 1][1]
-        spans[name] = finalize[start_ix:end_ix]
-    readonly_chunk_phases = {
-        "condition_chunk",
-        "procedure_chunk",
-        "measurement_chunk",
-        "drug_chunk",
-        "observation_chunk",
-    }
-    common_runtime_end_marker = "-- Step 1: attach the deduplicated source database"
-    common_runtime_end_ix = common.index(common_runtime_end_marker)
-    readonly_common = common[:common_runtime_end_ix]
-    if phase == "tail":
-        phase_map[phase] = common + finalize_prelude + spans["death"] + spans["episode"] + spans["episode_event"] + spans["summary"]
-    elif phase in readonly_chunk_phases:
-        phase_map[phase] = readonly_common + spans[phase]
-    else:
-        phase_map[phase] = common + finalize_prelude + spans[phase]
-
-if phase not in phase_map:
-    raise SystemExit(f"Unsupported phase: {phase}")
-s = phase_map[phase]
-
-def replace_one(pattern: str, replacement: str, label: str) -> None:
-    global s
-    s, count = re.subn(pattern, lambda _: replacement, s, flags=re.MULTILINE)
-    if count != 1:
-        raise SystemExit(f"Expected exactly 1 {label} setting in SQL template, found {count}")
-
-replace_one(r"^PRAGMA\s+threads\s*=.*;$", f"PRAGMA threads = {threads};", "PRAGMA threads")
-replace_one(r"^PRAGMA\s+memory_limit\s*=.*;$", f"PRAGMA memory_limit = '{sql_quote(mem_limit)}';", "PRAGMA memory_limit")
-replace_one(r"^PRAGMA\s+temp_directory\s*=.*;$", f"PRAGMA temp_directory = '{sql_quote(temp_dir)}';", "PRAGMA temp_directory")
-replace_one(r"^SET\s+VARIABLE\s+partition_db\s*=.*;$", f"SET VARIABLE partition_db = '{sql_quote(partition_db)}';", "partition_db")
-replace_one(r"^SET\s+VARIABLE\s+batch_output_dir\s*=.*;$", f"SET VARIABLE batch_output_dir = '{sql_quote(batch_output_dir)}';", "batch_output_dir")
-replace_one(r"^SET\s+VARIABLE\s+finalize_output_dir\s*=.*;$", f"SET VARIABLE finalize_output_dir = '{sql_quote(finalize_output_dir)}';", "finalize_output_dir")
-replace_one(r"^SET\s+VARIABLE\s+batch_meta_output_dir\s*=.*;$", f"SET VARIABLE batch_meta_output_dir = '{sql_quote(batch_meta_output_dir)}';", "batch_meta_output_dir")
-replace_one(r"^SET\s+VARIABLE\s+tnx_dir\s*=.*;$", f"SET VARIABLE tnx_dir = '{sql_quote(tnx_dir)}';", "tnx_dir")
-replace_one(r"^SET\s+VARIABLE\s+src_db\s*=.*;$", f"SET VARIABLE src_db = '{sql_quote(src_db)}';", "src_db")
-replace_one(r"^SET\s+VARIABLE\s+vocab_dir\s*=.*;$", f"SET VARIABLE vocab_dir = '{sql_quote(vocab_dir)}';", "vocab_dir")
-replace_one(r"^SET\s+VARIABLE\s+batch_modulus\s*=.*;$", f"SET VARIABLE batch_modulus = {batch_count};", "batch_modulus")
-replace_one(r"^SET\s+VARIABLE\s+batch_remainder\s*=.*;$", f"SET VARIABLE batch_remainder = {batch_remainder};", "batch_remainder")
-replace_one(r"^SET\s+VARIABLE\s+batch_id\s*=.*;$", f"SET VARIABLE batch_id = {batch_id};", "batch_id")
-replace_one(r"^SET\s+VARIABLE\s+condition_person_chunk_size\s*=.*;$", f"SET VARIABLE condition_person_chunk_size = {condition_chunk_size};", "condition_person_chunk_size")
-replace_one(r"^SET\s+VARIABLE\s+procedure_person_chunk_size\s*=.*;$", f"SET VARIABLE procedure_person_chunk_size = {procedure_chunk_size};", "procedure_person_chunk_size")
-replace_one(r"^SET\s+VARIABLE\s+measurement_person_chunk_size\s*=.*;$", f"SET VARIABLE measurement_person_chunk_size = {measurement_chunk_size};", "measurement_person_chunk_size")
-replace_one(r"^SET\s+VARIABLE\s+drug_person_chunk_size\s*=.*;$", f"SET VARIABLE drug_person_chunk_size = {drug_chunk_size};", "drug_person_chunk_size")
-replace_one(r"^SET\s+VARIABLE\s+observation_person_chunk_size\s*=.*;$", f"SET VARIABLE observation_person_chunk_size = {observation_chunk_size};", "observation_person_chunk_size")
-replace_one(r"^SET\s+VARIABLE\s+resume_source_table\s*=.*;$", f"SET VARIABLE resume_source_table = '{sql_quote(selected_source_table)}';", "resume_source_table")
-replace_one(r"^SET\s+VARIABLE\s+resume_chunk_id\s*=.*;$", f"SET VARIABLE resume_chunk_id = {selected_chunk_id};", "resume_chunk_id")
-
-partition_attach = f"ATTACH '{sql_quote(partition_db)}' AS partitiondb;"
-if phase not in {"prep", "partition"}:
-    partition_attach = f"ATTACH '{sql_quote(partition_db)}' AS partitiondb (READ_ONLY);"
-if re.search(r"^ATTACH\s+'__PARTITION_DB__'\s+AS\s+partitiondb.*;$", s, flags=re.MULTILINE):
-    replace_one(r"^ATTACH\s+'__PARTITION_DB__'\s+AS\s+partitiondb.*;$", partition_attach, "partitiondb attach")
-s = s.replace("__SRC_DB__", sql_quote(src_db))
-s = s.replace("__PARTITION_DB__", sql_quote(partition_db))
-
-Path(output_path).write_text(s)
-PY
+  PYTHONPATH="$RENDERER_ROOT${PYTHONPATH:+:$PYTHONPATH}" \
+    "$PYTHON_BIN" -m etl_sql_renderer build-cdm \
+    --template "$SQL_FILE" \
+    --output "$output_sql" \
+    --phase "$phase" \
+    --threads "$phase_threads" \
+    --memory-limit "$phase_mem_limit" \
+    --max-temp-size "$phase_max_temp_size" \
+    --temp-dir "$phase_temp_dir" \
+    --tnx-dir "$TNX_DIR" \
+    --source-db "$SRC_DB" \
+    --vocab-dir "$VOCAB_DIR" \
+    --partition-db "$PARTITION_DB_FILE" \
+    --batch-output-dir "$BATCH_OUTPUT_DIR" \
+    --batch-metadata-output-dir "$BATCH_META_OUTPUT_DIR" \
+    --finalize-output-dir "$FINALIZE_OUTPUT_DIR" \
+    --batch-count "$BATCH_COUNT" \
+    --batch-remainder "$batch_remainder" \
+    --batch-id "$batch_id" \
+    --condition-chunk-size "$CONDITION_PERSON_CHUNK_SIZE" \
+    --procedure-chunk-size "$PROCEDURE_PERSON_CHUNK_SIZE" \
+    --measurement-chunk-size "$MEASUREMENT_PERSON_CHUNK_SIZE" \
+    --drug-chunk-size "$DRUG_PERSON_CHUNK_SIZE" \
+    --observation-chunk-size "$OBSERVATION_PERSON_CHUNK_SIZE" \
+    --source-table "$selected_source_table" \
+    --chunk-id "$selected_chunk_id"
 }
 
 run_phase() {
@@ -382,8 +280,8 @@ run_phase() {
   local -a duckdb_cmd=("$DUCKDB_BIN")
   [[ "$readonly_mode" == "1" ]] && duckdb_cmd+=(-readonly)
   duckdb_cmd+=("$db_file" -f "$sql_path")
-  if [[ "$NUMACTL" == "1" ]] && command -v numactl >/dev/null 2>&1; then
-    duckdb_cmd=(numactl --interleave=all "${duckdb_cmd[@]}")
+  if [[ "$NUMACTL" == "1" ]]; then
+    duckdb_cmd=("$NUMACTL_BIN" "--interleave=$NUMA_NODES" "${duckdb_cmd[@]}")
   fi
 
   : > "$run_output"
@@ -391,7 +289,7 @@ run_phase() {
   log "START phase=$phase_name${detail:+ detail=\"$detail\"} db=$db_file output=$run_output"
 
   set +e
-  /usr/bin/time -o "$time_output" -f 'elapsed_sec=%e cpu_pct=%P max_rss_kb=%M' \
+  "$TIME_BIN" -o "$time_output" -f 'elapsed_sec=%e cpu_pct=%P max_rss_kb=%M' \
     "${duckdb_cmd[@]}" </dev/null >"$run_output" 2>&1
   local cmd_status=$?
   set -e
@@ -429,7 +327,7 @@ run_phase_with_temp_cleanup() {
 
 query_db() {
   local sql=$1
-  "$DUCKDB_BIN" "$WORK_DB_FILE" -c "$sql" 2>/dev/null
+  "${query_cmd[@]}" "$WORK_DB_FILE" -c "$sql" 2>/dev/null
 }
 
 run_batch_job() {
@@ -440,7 +338,7 @@ run_batch_job() {
   local batch_sql="$RENDER_DIR/build_cdm_batch_${batch_label}.sql"
   local batch_temp_dir="$DUCKDB_TEMP_DIR/batch_${batch_label}"
   cp --reflink=auto "$BATCH_BASE_DB_FILE" "$batch_db"
-  render_phase_sql batch "$batch_sql" "$batch_index" "$batch_index" "" 0 "$THREADS" "$MEM_LIMIT" "$batch_temp_dir"
+  render_phase_sql batch "$batch_sql" "$batch_index" "$batch_index" "" 0 "$BATCH_THREADS" "$BATCH_MEM_LIMIT" "$batch_temp_dir" "$BATCH_MAX_TEMP_SIZE"
   run_phase_with_temp_cleanup "$batch_temp_dir" \
     "batch" "$batch_sql" "$batch_db" "batch_id=$batch_index;batch_remainder=$batch_index;batch_modulus=$BATCH_COUNT"
   rm -f "$batch_db" "$batch_db.wal"
@@ -482,8 +380,11 @@ merge_batch_meta() {
 
 run_condition_finalize() {
   local plan_sql="$RENDER_DIR/build_cdm_condition_plan.sql"
-  render_phase_sql condition_plan "$plan_sql" 0 0 "" 0 "$FINALIZE_THREADS" "$FINALIZE_WORKER_MEM_LIMIT"
+  render_phase_sql condition_plan "$plan_sql"
   run_phase "condition_plan" "$plan_sql" "$WORK_DB_FILE" "scope=condition_plan;chunk_size=$CONDITION_PERSON_CHUNK_SIZE"
+
+  local chunk_list="$WORKDIR/condition_chunks.tsv"
+  query_db "COPY (SELECT chunk_id, min_person_id, max_person_id, row_count, condition_id_start, condition_id_end FROM meta.resume_condition_chunk_plan ORDER BY chunk_id) TO '/dev/stdout' (FORMAT CSV, DELIMITER '\t', HEADER false);" > "$chunk_list"
 
   local active=0
   local failure=0
@@ -491,7 +392,7 @@ run_condition_finalize() {
     [[ -n "${chunk_id:-}" ]] || continue
     local chunk_sql="$RENDER_DIR/build_cdm_condition_${chunk_id}.sql"
     local chunk_temp_dir="$DUCKDB_TEMP_DIR/finalize_condition_${chunk_id}"
-    render_phase_sql condition_chunk "$chunk_sql" 0 0 "" "$chunk_id" "$FINALIZE_THREADS" "$FINALIZE_WORKER_MEM_LIMIT" "$chunk_temp_dir"
+    render_phase_sql condition_chunk "$chunk_sql" 0 0 "" "$chunk_id" "$FINALIZE_CONDITION_THREADS" "$FINALIZE_CONDITION_MEM_LIMIT" "$chunk_temp_dir" "$FINALIZE_CONDITION_MAX_TEMP_SIZE"
     run_phase_with_temp_cleanup "$chunk_temp_dir" \
       "condition_chunk" "$chunk_sql" "$WORK_DB_FILE" \
       "chunk_id=$chunk_id;person_range=$min_person_id-$max_person_id;row_count=$row_count;condition_id_start=$condition_id_start;condition_id_end=$condition_id_end" 1 &
@@ -503,7 +404,7 @@ run_condition_finalize() {
       fi
       active=$((active - 1))
     fi
-  done < <(query_db "COPY (SELECT chunk_id, min_person_id, max_person_id, row_count, condition_id_start, condition_id_end FROM meta.resume_condition_chunk_plan ORDER BY chunk_id) TO '/dev/stdout' (FORMAT CSV, DELIMITER '\t', HEADER false);")
+  done < "$chunk_list"
   while [[ "$active" -gt 0 ]]; do
     if ! wait -n; then
       failure=1
@@ -522,8 +423,11 @@ run_condition_finalize() {
 
 run_procedure_finalize() {
   local plan_sql="$RENDER_DIR/build_cdm_procedure_plan.sql"
-  render_phase_sql procedure_plan "$plan_sql" 0 0 "" 0 "$FINALIZE_THREADS" "$FINALIZE_WORKER_MEM_LIMIT"
+  render_phase_sql procedure_plan "$plan_sql"
   run_phase "procedure_plan" "$plan_sql" "$WORK_DB_FILE" "scope=procedure_plan;chunk_size=$PROCEDURE_PERSON_CHUNK_SIZE"
+
+  local chunk_list="$WORKDIR/procedure_chunks.tsv"
+  query_db "COPY (SELECT chunk_id, min_person_id, max_person_id, row_count, procedure_id_start, procedure_id_end FROM meta.resume_procedure_chunk_plan ORDER BY chunk_id) TO '/dev/stdout' (FORMAT CSV, DELIMITER '\t', HEADER false);" > "$chunk_list"
 
   local active=0
   local failure=0
@@ -531,7 +435,7 @@ run_procedure_finalize() {
     [[ -n "${chunk_id:-}" ]] || continue
     local chunk_sql="$RENDER_DIR/build_cdm_procedure_${chunk_id}.sql"
     local chunk_temp_dir="$DUCKDB_TEMP_DIR/finalize_procedure_${chunk_id}"
-    render_phase_sql procedure_chunk "$chunk_sql" 0 0 "" "$chunk_id" "$FINALIZE_THREADS" "$FINALIZE_WORKER_MEM_LIMIT" "$chunk_temp_dir"
+    render_phase_sql procedure_chunk "$chunk_sql" 0 0 "" "$chunk_id" "$FINALIZE_PROCEDURE_THREADS" "$FINALIZE_PROCEDURE_MEM_LIMIT" "$chunk_temp_dir" "$FINALIZE_PROCEDURE_MAX_TEMP_SIZE"
     run_phase_with_temp_cleanup "$chunk_temp_dir" \
       "procedure_chunk" "$chunk_sql" "$WORK_DB_FILE" \
       "chunk_id=$chunk_id;person_range=$min_person_id-$max_person_id;row_count=$row_count;procedure_id_start=$procedure_id_start;procedure_id_end=$procedure_id_end" 1 &
@@ -543,7 +447,7 @@ run_procedure_finalize() {
       fi
       active=$((active - 1))
     fi
-  done < <(query_db "COPY (SELECT chunk_id, min_person_id, max_person_id, row_count, procedure_id_start, procedure_id_end FROM meta.resume_procedure_chunk_plan ORDER BY chunk_id) TO '/dev/stdout' (FORMAT CSV, DELIMITER '\t', HEADER false);")
+  done < "$chunk_list"
   while [[ "$active" -gt 0 ]]; do
     if ! wait -n; then
       failure=1
@@ -562,8 +466,11 @@ run_procedure_finalize() {
 
 run_measurement_finalize() {
   local plan_sql="$RENDER_DIR/build_cdm_measurement_plan.sql"
-  render_phase_sql measurement_plan "$plan_sql" 0 0 "" 0 "$FINALIZE_THREADS" "$FINALIZE_WORKER_MEM_LIMIT"
+  render_phase_sql measurement_plan "$plan_sql"
   run_phase "measurement_plan" "$plan_sql" "$WORK_DB_FILE" "scope=measurement_plan;chunk_size=$MEASUREMENT_PERSON_CHUNK_SIZE"
+
+  local chunk_list="$WORKDIR/measurement_chunks.tsv"
+  query_db "COPY (SELECT source_table, chunk_id, min_person_id, max_person_id, row_count, measurement_id_start, measurement_id_end FROM meta.resume_measurement_chunk_plan ORDER BY source_priority, chunk_id) TO '/dev/stdout' (FORMAT CSV, DELIMITER '\t', HEADER false);" > "$chunk_list"
 
   local active=0
   local failure=0
@@ -571,7 +478,7 @@ run_measurement_finalize() {
     [[ -n "${source_table:-}" ]] || continue
     local chunk_sql="$RENDER_DIR/build_cdm_measurement_${source_table}_${chunk_id}.sql"
     local chunk_temp_dir="$DUCKDB_TEMP_DIR/finalize_measurement_${source_table}_${chunk_id}"
-    render_phase_sql measurement_chunk "$chunk_sql" 0 0 "$source_table" "$chunk_id" "$FINALIZE_THREADS" "$FINALIZE_WORKER_MEM_LIMIT" "$chunk_temp_dir"
+    render_phase_sql measurement_chunk "$chunk_sql" 0 0 "$source_table" "$chunk_id" "$FINALIZE_MEASUREMENT_THREADS" "$FINALIZE_MEASUREMENT_MEM_LIMIT" "$chunk_temp_dir" "$FINALIZE_MEASUREMENT_MAX_TEMP_SIZE"
     run_phase_with_temp_cleanup "$chunk_temp_dir" \
       "measurement_chunk" "$chunk_sql" "$WORK_DB_FILE" \
       "source_table=$source_table;chunk_id=$chunk_id;person_range=$min_person_id-$max_person_id;row_count=$row_count;measurement_id_start=$measurement_id_start;measurement_id_end=$measurement_id_end" 1 &
@@ -583,7 +490,7 @@ run_measurement_finalize() {
       fi
       active=$((active - 1))
     fi
-  done < <(query_db "COPY (SELECT source_table, chunk_id, min_person_id, max_person_id, row_count, measurement_id_start, measurement_id_end FROM meta.resume_measurement_chunk_plan ORDER BY source_priority, chunk_id) TO '/dev/stdout' (FORMAT CSV, DELIMITER '\t', HEADER false);")
+  done < "$chunk_list"
   while [[ "$active" -gt 0 ]]; do
     if ! wait -n; then
       failure=1
@@ -602,8 +509,11 @@ run_measurement_finalize() {
 
 run_drug_finalize() {
   local plan_sql="$RENDER_DIR/build_cdm_drug_plan.sql"
-  render_phase_sql drug_plan "$plan_sql" 0 0 "" 0 "$FINALIZE_THREADS" "$FINALIZE_WORKER_MEM_LIMIT"
+  render_phase_sql drug_plan "$plan_sql"
   run_phase "drug_plan" "$plan_sql" "$WORK_DB_FILE" "scope=drug_plan;chunk_size=$DRUG_PERSON_CHUNK_SIZE"
+
+  local chunk_list="$WORKDIR/drug_chunks.tsv"
+  query_db "COPY (SELECT source_table, chunk_id, min_person_id, max_person_id, row_count, drug_id_start, drug_id_end FROM meta.resume_drug_chunk_plan ORDER BY source_priority, chunk_id) TO '/dev/stdout' (FORMAT CSV, DELIMITER '\t', HEADER false);" > "$chunk_list"
 
   local active=0
   local failure=0
@@ -611,7 +521,7 @@ run_drug_finalize() {
     [[ -n "${source_table:-}" ]] || continue
     local chunk_sql="$RENDER_DIR/build_cdm_drug_${source_table}_${chunk_id}.sql"
     local chunk_temp_dir="$DUCKDB_TEMP_DIR/finalize_drug_${source_table}_${chunk_id}"
-    render_phase_sql drug_chunk "$chunk_sql" 0 0 "$source_table" "$chunk_id" "$FINALIZE_THREADS" "$FINALIZE_WORKER_MEM_LIMIT" "$chunk_temp_dir"
+    render_phase_sql drug_chunk "$chunk_sql" 0 0 "$source_table" "$chunk_id" "$FINALIZE_DRUG_THREADS" "$FINALIZE_DRUG_MEM_LIMIT" "$chunk_temp_dir" "$FINALIZE_DRUG_MAX_TEMP_SIZE"
     run_phase_with_temp_cleanup "$chunk_temp_dir" \
       "drug_chunk" "$chunk_sql" "$WORK_DB_FILE" \
       "source_table=$source_table;chunk_id=$chunk_id;person_range=$min_person_id-$max_person_id;row_count=$row_count;drug_id_start=$drug_id_start;drug_id_end=$drug_id_end" 1 &
@@ -623,7 +533,7 @@ run_drug_finalize() {
       fi
       active=$((active - 1))
     fi
-  done < <(query_db "COPY (SELECT source_table, chunk_id, min_person_id, max_person_id, row_count, drug_id_start, drug_id_end FROM meta.resume_drug_chunk_plan ORDER BY source_priority, chunk_id) TO '/dev/stdout' (FORMAT CSV, DELIMITER '\t', HEADER false);")
+  done < "$chunk_list"
   while [[ "$active" -gt 0 ]]; do
     if ! wait -n; then
       failure=1
@@ -642,8 +552,11 @@ run_drug_finalize() {
 
 run_observation_finalize() {
   local plan_sql="$RENDER_DIR/build_cdm_observation_plan.sql"
-  render_phase_sql observation_plan "$plan_sql" 0 0 "" 0 "$FINALIZE_THREADS" "$FINALIZE_WORKER_MEM_LIMIT"
+  render_phase_sql observation_plan "$plan_sql"
   run_phase "observation_plan" "$plan_sql" "$WORK_DB_FILE" "scope=observation_plan;chunk_size=$OBSERVATION_PERSON_CHUNK_SIZE"
+
+  local chunk_list="$WORKDIR/observation_chunks.tsv"
+  query_db "COPY (SELECT source_table, chunk_id, min_person_id, max_person_id, row_count, observation_id_start, observation_id_end FROM meta.resume_observation_chunk_plan ORDER BY source_priority, chunk_id) TO '/dev/stdout' (FORMAT CSV, DELIMITER '\t', HEADER false);" > "$chunk_list"
 
   local active=0
   local failure=0
@@ -651,7 +564,7 @@ run_observation_finalize() {
     [[ -n "${source_table:-}" ]] || continue
     local chunk_sql="$RENDER_DIR/build_cdm_observation_${source_table}_${chunk_id}.sql"
     local chunk_temp_dir="$DUCKDB_TEMP_DIR/finalize_observation_${source_table}_${chunk_id}"
-    render_phase_sql observation_chunk "$chunk_sql" 0 0 "$source_table" "$chunk_id" "$FINALIZE_THREADS" "$FINALIZE_WORKER_MEM_LIMIT" "$chunk_temp_dir"
+    render_phase_sql observation_chunk "$chunk_sql" 0 0 "$source_table" "$chunk_id" "$FINALIZE_OBSERVATION_THREADS" "$FINALIZE_OBSERVATION_MEM_LIMIT" "$chunk_temp_dir" "$FINALIZE_OBSERVATION_MAX_TEMP_SIZE"
     run_phase_with_temp_cleanup "$chunk_temp_dir" \
       "observation_chunk" "$chunk_sql" "$WORK_DB_FILE" \
       "source_table=$source_table;chunk_id=$chunk_id;person_range=$min_person_id-$max_person_id;row_count=$row_count;observation_id_start=$observation_id_start;observation_id_end=$observation_id_end" 1 &
@@ -663,7 +576,7 @@ run_observation_finalize() {
       fi
       active=$((active - 1))
     fi
-  done < <(query_db "COPY (SELECT source_table, chunk_id, min_person_id, max_person_id, row_count, observation_id_start, observation_id_end FROM meta.resume_observation_chunk_plan ORDER BY source_priority, chunk_id) TO '/dev/stdout' (FORMAT CSV, DELIMITER '\t', HEADER false);")
+  done < "$chunk_list"
   while [[ "$active" -gt 0 ]]; do
     if ! wait -n; then
       failure=1
@@ -724,9 +637,6 @@ run_finalize_sequence() {
   echo "FINAL_DB_FILE                 : $DB_FILE"
   echo "THREADS                       : $THREADS"
   echo "MEM_LIMIT                     : $MEM_LIMIT"
-  echo "FINALIZE_THREADS              : $FINALIZE_THREADS"
-  echo "FINALIZE_WORKER_MEM_LIMIT     : $FINALIZE_WORKER_MEM_LIMIT"
-  echo "FINALIZE_PARALLEL_JOBS        : $FINALIZE_PARALLEL_JOBS"
   echo "FINALIZE_CONDITION_PARALLEL_JOBS    : $FINALIZE_CONDITION_PARALLEL_JOBS"
   echo "FINALIZE_PROCEDURE_PARALLEL_JOBS    : $FINALIZE_PROCEDURE_PARALLEL_JOBS"
   echo "FINALIZE_MEASUREMENT_PARALLEL_JOBS  : $FINALIZE_MEASUREMENT_PARALLEL_JOBS"
@@ -760,7 +670,7 @@ render_phase_sql partition "$partition_sql" 0 0
 run_phase "partition" "$partition_sql" "$WORK_DB_FILE" "scope=global_partition"
 
 log "Checkpointing and snapshotting prepared work DB for isolated batch workers"
-"$DUCKDB_BIN" "$WORK_DB_FILE" -c "CHECKPOINT;" </dev/null >>"$LOG_FILE" 2>&1
+"${query_cmd[@]}" "$WORK_DB_FILE" -c "CHECKPOINT;" </dev/null >>"$LOG_FILE" 2>&1
 cp --reflink=auto "$WORK_DB_FILE" "$BATCH_BASE_DB_FILE"
 
 run_parallel_batches
@@ -781,7 +691,7 @@ run_finalize_sequence
 ###############################################################################
 
 [[ -s "$WORK_DB_FILE" ]] || { log "Expected staged database was not produced: $WORK_DB_FILE"; exit 1; }
-"$DUCKDB_BIN" "$WORK_DB_FILE" -c "CHECKPOINT;" </dev/null >>"$LOG_FILE" 2>&1
+"${query_cmd[@]}" "$WORK_DB_FILE" -c "CHECKPOINT;" </dev/null >>"$LOG_FILE" 2>&1
 [[ ! -e "$WORK_DB_FILE.wal" ]] || { log "Staged database WAL remains after checkpoint: $WORK_DB_FILE.wal"; exit 1; }
 log "Replacing final database"
 mv -f "$WORK_DB_FILE" "$DB_FILE"
@@ -792,10 +702,10 @@ rm -f "$DB_FILE.wal"
 ###############################################################################
 
 log "Final summary stats:"
-"$DUCKDB_BIN" "$DB_FILE" -c "SELECT * FROM meta.summary_stats ORDER BY CASE WHEN source_table = 'TOTAL' THEN 1 ELSE 0 END, source_table;" </dev/null | tee -a "$LOG_FILE"
+"${query_cmd[@]}" "$DB_FILE" -c "SELECT * FROM meta.summary_stats ORDER BY CASE WHEN source_table = 'TOTAL' THEN 1 ELSE 0 END, source_table;" </dev/null | tee -a "$LOG_FILE"
 
 log "Final CDM row counts:"
-"$DUCKDB_BIN" "$DB_FILE" -c "
+"${query_cmd[@]}" "$DB_FILE" -c "
 SELECT 'person' AS table_name, COUNT(*)::BIGINT AS row_count FROM cdm.person
 UNION ALL SELECT 'visit_occurrence', COUNT(*) FROM cdm.visit_occurrence
 UNION ALL SELECT 'condition_occurrence', COUNT(*) FROM cdm.condition_occurrence
@@ -815,4 +725,3 @@ log "build_cdm completed successfully"
 log "End: $(date --iso-8601=seconds)"
 log "Elapsed seconds: $((END_EPOCH - START_EPOCH))"
 log "Final output: $DB_FILE (bytes=$(file_bytes "$DB_FILE"))"
-

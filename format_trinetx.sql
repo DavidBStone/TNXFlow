@@ -15,6 +15,7 @@
 PRAGMA threads=__THREADS__;
 PRAGMA memory_limit='__MEMORY_LIMIT__';
 PRAGMA temp_directory='__TMPDIR__';
+SET max_temp_directory_size = '__MAX_TEMP_SIZE__';
 SET preserve_insertion_order=false;
 
 COPY (

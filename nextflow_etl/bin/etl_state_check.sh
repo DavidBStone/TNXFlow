@@ -53,6 +53,7 @@ NEXTFLOW_DIR=""
 NEXTFLOW_WORK_DIR=""
 NEXTFLOW_CACHE_DIR=""
 DUCKDB_BIN=""
+CONFIG_SNAPSHOT=""
 STEPS_ARG=""
 REASON_ARG=""
 EXIT_STATUS_ARG=""
@@ -79,6 +80,7 @@ while [[ $# -gt 0 ]]; do
     --nextflow-work-dir) NEXTFLOW_WORK_DIR="$2"; shift 2 ;;
     --nextflow-cache-dir) NEXTFLOW_CACHE_DIR="$2"; shift 2 ;;
     --duckdb-bin) DUCKDB_BIN="$2"; shift 2 ;;
+    --config-snapshot) CONFIG_SNAPSHOT="$2"; shift 2 ;;
     --steps) STEPS_ARG="$2"; shift 2 ;;
     --reason) REASON_ARG="$2"; shift 2 ;;
     --exit-status) EXIT_STATUS_ARG="$2"; shift 2 ;;
@@ -241,14 +243,40 @@ raw_metadata_files() {
   return 0
 }
 
+renderer_shared_code_deps() {
+  printf '%s\n' \
+    "$ETL_DIR/etl_sql_renderer/__init__.py" \
+    "$ETL_DIR/etl_sql_renderer/__main__.py" \
+    "$ETL_DIR/etl_sql_renderer/cli.py" \
+    "$ETL_DIR/etl_sql_renderer/common.py" \
+    "$ETL_DIR/etl_sql_renderer/renderers/__init__.py"
+}
+
+renderer_code_deps() {
+  renderer_shared_code_deps
+  printf '%s/etl_sql_renderer/renderers/%s.py\n' "$ETL_DIR" "$1"
+}
+
 code_deps() {
   case "$1" in
     RAW_DEDUP) printf '%s\n' "$ETL_DIR/dedup_trinetx.sh" ;;
     FORMAT_TRINETX) printf '%s\n' "$ETL_DIR/run_format_trinetx.sh" "$SQL_DIR/format_trinetx.sql" ;;
-    DUPLICATE_CHECK) printf '%s\n' "$ETL_DIR/run_trinetx_duplicate_check.sh" "$SQL_DIR/trinetx_duplicate_check.sql" ;;
-    DEDUPLICATION) printf '%s\n' "$ETL_DIR/run_trinetx_deduplication.sh" "$SQL_DIR/trinetx_deduplication.sql" ;;
-    BUILD_CDM) printf '%s\n' "$ETL_DIR/run_build_cdm.sh" "$SQL_DIR/build_cdm.sql" ;;
-    FINAL_OMOP_BUILD) printf '%s\n' "$ETL_DIR/run_final_omop_build.sh" "$SQL_DIR/final_omop_build.sql" ;;
+    DUPLICATE_CHECK)
+      printf '%s\n' "$ETL_DIR/run_trinetx_duplicate_check.sh" "$SQL_DIR/trinetx_duplicate_check.sql"
+      renderer_code_deps duplicate_check
+      ;;
+    DEDUPLICATION)
+      printf '%s\n' "$ETL_DIR/run_trinetx_deduplication.sh" "$SQL_DIR/trinetx_deduplication.sql"
+      renderer_code_deps deduplication
+      ;;
+    BUILD_CDM)
+      printf '%s\n' "$ETL_DIR/run_build_cdm.sh" "$SQL_DIR/build_cdm.sql"
+      renderer_code_deps build_cdm
+      ;;
+    FINAL_OMOP_BUILD)
+      printf '%s\n' "$ETL_DIR/run_final_omop_build.sh" "$SQL_DIR/final_omop_build.sql"
+      renderer_code_deps final_omop_build
+      ;;
     OMOP_DQD) printf '%s\n' "$ETL_DIR/run_omop_data_quality_check.sh" "$R_DIR/omop_data_quality_check.R" ;;
   esac
 }
@@ -751,6 +779,8 @@ write_state_file() {
     write_text_field vocab_mtimes "$snapshot_vocab_mtimes"
     write_text_field raw_metadata_mtimes "$snapshot_raw_metadata_mtimes"
     write_text_field configuration_key "$(configuration_key "$step")"
+    write_text_field config_snapshot "$CONFIG_SNAPSHOT"
+    write_text_field paths_config_version "1"
     write_text_field state_key "$snapshot_state_key"
     write_text_field previous_state_key "$snapshot_previous_state_key"
     write_text_field output_file_sizes "$snapshot_output_sizes"

@@ -1,0 +1,178 @@
+# TriNetX ETL machine settings — version 1; pipeline integration is pending.
+# The preflight Bash script will invoke resource detection when a value is auto,
+# validate the resolved allocations, and save them before launching Nextflow.
+# No shared/dedicated modes. CPU and memory percentages are directly editable.
+# Scratch/output/source paths belong in paths.yaml.
+#
+# Types: percentages are numbers >0 and <=100; counts are positive integers.
+# Resource values accept "auto" or an explicit value of the documented type.
+# Memory/size strings require units: "64GB", "64GiB", "512MB", etc.
+# Explicit allocations replace auto calculations; percentages are NOT reapplied
+# to explicit values. Reject allocations exceeding their enclosing budgets.
+# etl_config.machine validates and resolves this interface. Wrapper integration
+# follows separately; these are not existing wrapper variable names.
+
+config_version: 1
+
+# Executable names resolve through PATH; absolute executable paths are also valid.
+# CLI DuckDB selection does not select the engine used by R/DatabaseConnector.
+executables:
+  nextflow: "nextflow"
+  java: "java"
+  duckdb: "duckdb"
+  python: "python3"
+  rscript: "Rscript"
+  bash: "bash"
+  numactl: "numactl"
+  time: "/usr/bin/time"
+
+resources:
+  # Detect logical CPUs available to this process, respecting affinity and
+  # container/scheduler restrictions. No fixed upper cap.
+  # auto = max(1, floor(detected CPU capacity * cpu_percent / 100)).
+  cpus: "auto"                   # logical CPUs, not physical cores
+  cpu_percent: 90
+
+  # Effective capacity respects host RAM and applicable container/job limits.
+  # With the availability guard, auto = memory_percent / 100 times the lesser
+  # of effective capacity and currently available memory within those limits.
+  # No fixed GB cap. An explicit memory value is the TOTAL ETL budget, not the
+  # DuckDB limit. Validate explicit budgets against currently available memory
+  # when the guard is enabled; report a conflict instead of silently reducing.
+  memory: "auto"
+  memory_percent: 80
+  respect_available_memory: true
+
+  # Aggregate managed-memory allowance across simultaneous DuckDB workers.
+  # 80% of the ETL budget means at most 64% of effective machine memory with
+  # default auto settings. Remaining ETL memory accommodates other allocations.
+  # DuckDB limits do not cap all process memory or guarantee absence of OOM.
+  duckdb_memory_percent: 80
+
+# auto: detect permitted NUMA nodes; use interleaving only when multiple nodes
+# and usable numactl support are present. Otherwise run without interleaving
+# and report why. Explicit interleave must fail validation if unavailable.
+# Use permitted nodes only. No CPU pinning is implied.
+numa_mode: "auto"                 # auto | off | interleave
+
+# Automatic worker policy, applied separately to each parallel phase.
+# Start from floor(CPU budget / target_threads_per_worker), minimum one.
+# Limit by phase max_workers, actual available work units, and memory capacity.
+# Reduce concurrency if equal division of the DuckDB pool would fall below
+# min_memory_per_worker. This threshold controls concurrency, not an assertion
+# that every query fits. A single worker may use less on a small machine.
+# auto threads = min(floor(CPU budget / selected workers), max_threads),
+# minimum one. Explicit thread counts override max_threads.
+# auto memory = DuckDB pool / selected workers (rounded down).
+# Explicit heterogeneous phase allocations must fit their SUM within budgets.
+# For mixed explicit/auto allocations, divide the remaining budget among the
+# auto workers. Explicit worker counts must also fit the phase/work-unit ceiling.
+# Unknown runtime chunk counts are handled by scheduling only existing chunks;
+# they do not require reading patient data during resource resolution.
+# Worker thresholds below are the confirmed defaults.
+worker_policy:
+  target_threads_per_worker: 6
+  min_memory_per_worker: "8GiB"
+
+# Spill allowance is separate from memory and does not include intermediate DBs,
+# exports, or final-output staging. Measure space on paths.yaml's temp_dir
+# filesystem (existing ancestor if necessary). Divide the aggregate allowance
+# among concurrent workers with isolated spill directories; do not give every
+# worker the whole allowance. The default allowance is 70% of free space.
+scratch:
+  spill_limit: "auto"             # aggregate size, or auto
+  free_space_percent: 70
+
+# Stage allocations. Threads and memory are PER WORKER; max_workers is a ceiling.
+# "auto" memory always uses the aggregate DuckDB pool defined above.
+# Stages and domain groups remain ordered; these controls do not parallelize
+# dependent stages. All concurrent allocations must fit the global budgets.
+stages:
+  raw_dedup:
+    sort_threads: "auto"          # use the CPU budget; tables remain serial
+    max_threads: 32               # ceiling for automatic sort threads
+    sort_memory: "auto"           # use the percentage below of total ETL memory
+    sort_memory_percent: 80
+
+  format_trinetx:
+    workers: "auto"
+    max_workers: 1
+    threads: "auto"
+    max_threads: 96
+    memory: "auto"
+
+  duplicate_check:
+    threads: "auto"
+    max_threads: 48
+    memory: "auto"
+    lock_retry_count: 20
+    lock_retry_sleep_seconds: 30
+
+  deduplication:
+    # Preserve count-wave order: lab+procedure, diagnosis+vitals, medication.
+    # Unlike the current hardcoded waves, resolved workers=1 MUST serialize them.
+    duplicate_counts:
+      workers: "auto"
+      max_workers: 2
+      lab: {threads: "auto", max_threads: 28, memory: "auto"}
+      procedure: {threads: "auto", max_threads: 20, memory: "auto"}
+      diagnosis: {threads: "auto", max_threads: 26, memory: "auto"}
+      vitals: {threads: "auto", max_threads: 22, memory: "auto"}
+      medication: {threads: "auto", max_threads: 48, memory: "auto"}
+    count_consolidation: {threads: "auto", max_threads: 48, memory: "auto"}
+    prep: {threads: "auto", max_threads: 16, memory: "auto"}
+    map: {threads: "auto", max_threads: 8, memory: "auto"}
+    small_domains:
+      workers: "auto"
+      max_workers: 2
+      threads: "auto"
+      max_threads: 4
+      memory: "auto"
+    large_domains: {threads: "auto", max_threads: 4, memory: "auto"}  # serial
+    merge: {threads: "auto", max_threads: 2, memory: "auto"}
+    finalize: {threads: "auto", max_threads: 2, memory: "auto"}
+
+  build_cdm:
+    # Total partitions, NOT concurrent workers; no automatic batch-count changes.
+    batch_count: 64
+    serial_phases: {threads: "auto", max_threads: 6, memory: "auto"}
+    batches:
+      workers: "auto"
+      max_workers: 8
+      threads: "auto"
+      max_threads: 6
+      memory: "auto"
+    # Chunk sizes count persons, not clinical rows. All are independently editable.
+    # Domain finalization groups execute sequentially; chunks can run concurrently.
+    finalize:
+      condition: {person_chunk_size: 500000, workers: "auto", max_workers: 8, threads: "auto", max_threads: 6, memory: "auto"}
+      procedure: {person_chunk_size: 500000, workers: "auto", max_workers: 8, threads: "auto", max_threads: 6, memory: "auto"}
+      measurement: {person_chunk_size: 500000, workers: "auto", max_workers: 6, threads: "auto", max_threads: 6, memory: "auto"}
+      drug: {person_chunk_size: 500000, workers: "auto", max_workers: 6, threads: "auto", max_threads: 6, memory: "auto"}
+      observation: {person_chunk_size: 500000, workers: "auto", max_workers: 8, threads: "auto", max_threads: 6, memory: "auto"}
+    log_duckdb_output: false
+
+  final_omop_build:
+    threads: "auto"
+    max_threads: 48
+    memory: "auto"
+
+  omop_dqd:
+    workers: 1                    # Currently limited to one DQD worker
+    threads: "auto"               # DuckDB SQL threads per worker
+    max_threads: 48
+    memory: "auto"                # DuckDB allowance per worker
+    keep_temp: false
+
+# Implementation requirements:
+# - No silent fallback to the existing large-server wrapper constants.
+# - Detect once for a launch; use fixed resolved settings throughout that run.
+# - Linux detection uses CPU affinity, cgroup v1/v2 limits, and MemAvailable.
+# - If detection is unavailable, auto fails. Explicit values can be supplied;
+#   disable respect_available_memory too if memory availability cannot be read.
+# - Record detection failures with the resolved settings; never assume an
+#   unrestricted host when detection fails.
+# - Account for explicit threads/memory when selecting auto worker counts.
+# - Print resolved totals, per-phase workers/threads/memory, spill, and NUMA mode.
+# - Keep ETL stages sequential and fail on invalid aggregate allocations.
+# - Available memory can change after preflight; startup checks are not guarantees.

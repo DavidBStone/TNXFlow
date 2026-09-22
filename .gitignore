@@ -78,8 +78,16 @@ FULL_Trinetx_OMOP_database_description.txt
 deduplication_logic.md
 joss.code-workspace
 publication_spec.md
+ETL_design_spec.md
 wrapper_conformity_check.txt
 wrapper_template.txt
+dir10k.yaml
+current_server_etl_settings
+machine_independent_strategy.md
+ETL_Repo_directory_structure.txt
+*_default.yaml
+*_specific.yaml
+OHDSI_v5_ETL_RULE_CATALOG.txt
 
 *.status
 
@@ -89,3 +97,6 @@ nextflow_etl/nextflow_home/
 nextflow_etl/nextflow_logs/
 nextflow_etl/nextflow_state/
 nextflow_etl/nextflow_work/
+
+# Default local ETL outputs and run snapshots
+/etl_output*/

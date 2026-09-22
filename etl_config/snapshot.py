@@ -1,0 +1,49 @@
+"""Atomic per-invocation snapshots and semantic configuration fingerprints."""
+from datetime import datetime, timezone
+import hashlib
+import json
+import os
+from pathlib import Path
+import tempfile
+
+
+def fingerprint(value):
+    return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def write_snapshot(source, supplied, resolved, launch_dir, machine=None):
+    root = Path(resolved["nextflow_dir"]) / "runs"
+    root.mkdir(parents=True, exist_ok=True)
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S.%fZ")
+    run = Path(tempfile.mkdtemp(prefix=stamp + "_", dir=root))
+    document = {
+        "snapshot_version": 1, "config_version": supplied["config_version"],
+        "created_at": stamp, "run_id": run.name,
+        "source_file": str(Path(source).resolve()), "launch_dir": str(Path(launch_dir).resolve()),
+        "supplied": supplied, "resolved": resolved,
+        "paths_fingerprint": fingerprint({"config_version": 1, "resolved": resolved}),
+    }
+    # Keep path and machine sections distinct within one atomic run snapshot.
+    if machine is not None:
+        document["machine"] = {
+            **machine,
+            "settings_fingerprint": fingerprint(machine["supplied"]),
+            "allocation_fingerprint": fingerprint({
+                key: value for key, value in machine["resolved"].items() if key != "detected"
+            }),
+        }
+    temporary = run / ".config.resolved.json.tmp"
+    target = run / "config.resolved.json"
+    try:
+        with temporary.open("x", encoding="utf-8") as handle:
+            json.dump(document, handle, indent=2, sort_keys=True)
+            handle.write("\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        temporary.chmod(0o444)
+        temporary.replace(target)
+    except BaseException:
+        temporary.unlink(missing_ok=True)
+        run.rmdir()
+        raise
+    return target

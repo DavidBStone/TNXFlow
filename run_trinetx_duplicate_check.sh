@@ -8,16 +8,24 @@ set -euo pipefail
 # Detects duplicate TriNetX encounters and counts linked clinical records.
 [[ $# -eq 0 ]] || { echo "This wrapper accepts no command-line arguments; run it through Nextflow." >&2; exit 2; }
 
+NUMACTL_BIN="${NUMACTL_BIN:?Set NUMACTL_BIN through Nextflow}"
+NUMA_NODES="${NUMA_NODES?Set NUMA_NODES through Nextflow}"
+NUMACTL="${NUMACTL:?Set NUMACTL through Nextflow}"
+MAX_TEMP_SIZE="${MAX_TEMP_SIZE:?Set MAX_TEMP_SIZE through Nextflow}"
+PYTHON_BIN="${PYTHON_BIN:?Set PYTHON_BIN through Nextflow}"
+TIME_BIN="${TIME_BIN:?Set TIME_BIN through Nextflow}"
+
+RENDERER_ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 TNX_DIR="${TNX_DIR:?Set TNX_DIR through Nextflow}"
-THREADS="${THREADS:-48}"
-MEM_LIMIT="${MEM_LIMIT:-460GB}"
+THREADS="${THREADS:?Set THREADS through Nextflow}"
+MEM_LIMIT="${MEM_LIMIT:?Set MEM_LIMIT through Nextflow}"
 TEMP_BASE="${TEMP_BASE:?Set TEMP_BASE through Nextflow}"
 DUCKDB_BIN="${DUCKDB_BIN:?Set DUCKDB_BIN through Nextflow}"
 SQL_FILE="${SQL_FILE:?Set SQL_FILE through Nextflow}"
 DB_FILE="$TNX_DIR/trinetx_duplicate_check.duckdb"
 LOG_DIR="${LOG_DIR:?Set LOG_DIR through Nextflow}"
-LOCK_RETRY_COUNT="${LOCK_RETRY_COUNT:-20}"
-LOCK_RETRY_SLEEP_SEC="${LOCK_RETRY_SLEEP_SEC:-30}"
+LOCK_RETRY_COUNT="${LOCK_RETRY_COUNT:?Set LOCK_RETRY_COUNT through Nextflow}"
+LOCK_RETRY_SLEEP_SEC="${LOCK_RETRY_SLEEP_SEC:?Set LOCK_RETRY_SLEEP_SEC through Nextflow}"
 REQUIRED_TABLES=(encounter lab_result vitals_signs medication_drug medication_ingredient diagnosis procedure)
 
 STAMP="$(date +%F_%H%M%S)"
@@ -47,7 +55,10 @@ cleanup() {
   rm -rf -- "$TEMP_DIR"
   exit "$status"
 }
-trap cleanup EXIT INT TERM HUP
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
 
 ###############################################################################
 # Input and requirement validation
@@ -55,8 +66,10 @@ trap cleanup EXIT INT TERM HUP
 
 [[ -f "$DUCKDB_BIN" ]] || { echo "DuckDB binary not found: $DUCKDB_BIN" >&2; exit 2; }
 [[ -x "$DUCKDB_BIN" ]] || { echo "DuckDB binary is not executable: $DUCKDB_BIN" >&2; exit 2; }
-command -v python3 >/dev/null 2>&1 || { echo "Python 3 not found" >&2; exit 2; }
-[[ -x /usr/bin/time ]] || { echo "Required executable not found: /usr/bin/time" >&2; exit 2; }
+command -v "$PYTHON_BIN" >/dev/null 2>&1 || { echo "Python 3 not found" >&2; exit 2; }
+"$PYTHON_BIN" -c 'import sys; raise SystemExit(sys.version_info < (3, 10))' || { echo "Python 3.10 or newer is required: $("$PYTHON_BIN" --version 2>&1)" >&2; exit 2; }
+[[ -f "$RENDERER_ROOT/etl_sql_renderer/__main__.py" ]] || { echo "SQL renderer package not found beneath: $RENDERER_ROOT" >&2; exit 2; }
+[[ -x "$TIME_BIN" ]] || { echo "Required executable not found: $TIME_BIN" >&2; exit 2; }
 [[ -d "$TNX_DIR" ]] || { echo "Missing TNX_DIR: $TNX_DIR" >&2; exit 2; }
 [[ -f "$SQL_FILE" ]] || { echo "Missing SQL file: $SQL_FILE" >&2; exit 2; }
 [[ "$THREADS" =~ ^[1-9][0-9]*$ ]] || { echo "THREADS must be a positive integer: $THREADS" >&2; exit 2; }
@@ -73,35 +86,20 @@ done
 
 cp "$SQL_FILE" "$RENDERED_SQL"
 
-python3 - "$RENDERED_SQL" "$THREADS" "$MEM_LIMIT" "$TEMP_DIR" "$TNX_DIR" <<'PY'
-import re
-import sys
-from pathlib import Path
+PYTHONPATH="$RENDERER_ROOT${PYTHONPATH:+:$PYTHONPATH}" \
+  "$PYTHON_BIN" -m etl_sql_renderer duplicate-check \
+  --template "$RENDERED_SQL" \
+  --output "$RENDERED_SQL" \
+  --threads "$THREADS" \
+  --memory-limit "$MEM_LIMIT" \
+  --max-temp-size "$MAX_TEMP_SIZE" \
+  --temp-dir "$TEMP_DIR" \
+  --tnx-dir "$TNX_DIR"
 
-
-def sql_quote(value: str) -> str:
-    return value.replace("'", "''")
-
-
-path, threads, mem_limit, temp_dir, tnx_dir = sys.argv[1:]
-p = Path(path)
-s = p.read_text()
-
-
-def replace_one(pattern: str, replacement: str, label: str) -> None:
-    global s
-    s, count = re.subn(pattern, lambda _: replacement, s, flags=re.MULTILINE)
-    if count != 1:
-        raise SystemExit(f"Expected exactly 1 {label} setting in SQL template, found {count}")
-
-
-replace_one(r"^PRAGMA\s+threads\s*=.*;$", f"PRAGMA threads={threads};", "PRAGMA threads")
-replace_one(r"^PRAGMA\s+memory_limit\s*=.*;$", f"PRAGMA memory_limit='{sql_quote(mem_limit)}';", "PRAGMA memory_limit")
-replace_one(r"^PRAGMA\s+temp_directory\s*=.*;$", f"PRAGMA temp_directory='{sql_quote(temp_dir)}';", "PRAGMA temp_directory")
-replace_one(r"^SET\s+VARIABLE\s+tnx_dir\s*=.*;$", f"SET VARIABLE tnx_dir = '{sql_quote(tnx_dir)}';", "SET VARIABLE tnx_dir")
-
-p.write_text(s)
-PY
+duckdb_cmd=("$DUCKDB_BIN" "$DB_FILE" -f "$RENDERED_SQL")
+if [[ "$NUMACTL" == "1" ]]; then
+  duckdb_cmd=("$NUMACTL_BIN" "--interleave=$NUMA_NODES" "${duckdb_cmd[@]}")
+fi
 
 ###############################################################################
 # Run-configuration logging
@@ -135,8 +133,8 @@ while true; do
   echo "Launching DuckDB attempt $attempt..." | tee -a "$LOG_FILE"
 
   set +e
-  /usr/bin/time -f 'elapsed_sec=%e cpu_pct=%P max_rss_kb=%M' \
-    "$DUCKDB_BIN" "$DB_FILE" -f "$RENDERED_SQL" </dev/null >"$RUN_OUTPUT" 2>&1
+  "$TIME_BIN" -f 'elapsed_sec=%e cpu_pct=%P max_rss_kb=%M' \
+    "${duckdb_cmd[@]}" </dev/null >"$RUN_OUTPUT" 2>&1
   cmd_status=$?
   set -e
 
@@ -178,4 +176,3 @@ END_EPOCH="$(date +%s)"
   echo "FINAL_OUTPUT           : $DB_FILE"
   echo "STATUS                 : success"
 } | tee -a "$LOG_FILE"
-

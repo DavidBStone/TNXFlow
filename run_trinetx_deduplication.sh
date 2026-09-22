@@ -8,6 +8,12 @@ set -euo pipefail
 # Applies TriNetX encounter and clinical-record deduplication rules.
 [[ $# -eq 0 ]] || { echo "This wrapper accepts no command-line arguments; run it through Nextflow." >&2; exit 2; }
 
+NUMACTL_BIN="${NUMACTL_BIN:?Set NUMACTL_BIN through Nextflow}"
+NUMA_NODES="${NUMA_NODES?Set NUMA_NODES through Nextflow}"
+PYTHON_BIN="${PYTHON_BIN:?Set PYTHON_BIN through Nextflow}"
+TIME_BIN="${TIME_BIN:?Set TIME_BIN through Nextflow}"
+
+RENDERER_ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 TNX_DIR="${TNX_DIR:?Set TNX_DIR through Nextflow}"
 DUPCHECK_DB="$TNX_DIR/trinetx_duplicate_check.duckdb"
 DB_FILE="$TNX_DIR/deduplication.duckdb"
@@ -16,34 +22,50 @@ LOG_DIR="${LOG_DIR:?Set LOG_DIR through Nextflow}"
 TEMP_BASE="${TEMP_BASE:?Set TEMP_BASE through Nextflow}"
 DUCKDB_BIN="${DUCKDB_BIN:?Set DUCKDB_BIN through Nextflow}"
 
-COUNT_CONSOLIDATION_THREADS="${COUNT_CONSOLIDATION_THREADS:-48}"
-COUNT_CONSOLIDATION_MEM_LIMIT="${COUNT_CONSOLIDATION_MEM_LIMIT:-460GB}"
-LAB_COUNT_THREADS=28
-LAB_COUNT_MEM_LIMIT=300GB
-PROCEDURE_COUNT_THREADS=20
-PROCEDURE_COUNT_MEM_LIMIT=160GB
-DIAGNOSIS_COUNT_THREADS=26
-DIAGNOSIS_COUNT_MEM_LIMIT=250GB
-VITALS_COUNT_THREADS=22
-VITALS_COUNT_MEM_LIMIT=210GB
-MEDICATION_COUNT_THREADS=48
-MEDICATION_COUNT_MEM_LIMIT=460GB
-PREP_THREADS="${PREP_THREADS:-16}"
-PREP_MEM_LIMIT="${PREP_MEM_LIMIT:-460GB}"
-MAP_THREADS="${MAP_THREADS:-8}"
-MAP_MEM_LIMIT="${MAP_MEM_LIMIT:-360GB}"
-DOMAIN_SMALL_THREADS="${DOMAIN_SMALL_THREADS:-4}"
-DOMAIN_SMALL_MEM_LIMIT="${DOMAIN_SMALL_MEM_LIMIT:-160GB}"
-DOMAIN_LARGE_THREADS="${DOMAIN_LARGE_THREADS:-4}"
-DOMAIN_LARGE_MEM_LIMIT="${DOMAIN_LARGE_MEM_LIMIT:-360GB}"
-MERGE_THREADS="${MERGE_THREADS:-2}"
-MERGE_MEM_LIMIT="${MERGE_MEM_LIMIT:-240GB}"
-FINALIZE_THREADS="${FINALIZE_THREADS:-2}"
-FINALIZE_MEM_LIMIT="${FINALIZE_MEM_LIMIT:-360GB}"
-DOMAIN_PARALLEL_JOBS="${DOMAIN_PARALLEL_JOBS:-2}"
-NUMACTL="${NUMACTL:-1}"
+COUNT_CONSOLIDATION_THREADS="${COUNT_CONSOLIDATION_THREADS:?Set COUNT_CONSOLIDATION_THREADS through Nextflow}"
+COUNT_CONSOLIDATION_MEM_LIMIT="${COUNT_CONSOLIDATION_MEM_LIMIT:?Set COUNT_CONSOLIDATION_MEM_LIMIT through Nextflow}"
+COUNT_CONSOLIDATION_MAX_TEMP_SIZE="${COUNT_CONSOLIDATION_MAX_TEMP_SIZE:?Set COUNT_CONSOLIDATION_MAX_TEMP_SIZE through Nextflow}"
+LAB_COUNT_THREADS="${LAB_COUNT_THREADS:?Set LAB_COUNT_THREADS through Nextflow}"
+LAB_COUNT_MEM_LIMIT="${LAB_COUNT_MEM_LIMIT:?Set LAB_COUNT_MEM_LIMIT through Nextflow}"
+LAB_COUNT_MAX_TEMP_SIZE="${LAB_COUNT_MAX_TEMP_SIZE:?Set LAB_COUNT_MAX_TEMP_SIZE through Nextflow}"
+PROCEDURE_COUNT_THREADS="${PROCEDURE_COUNT_THREADS:?Set PROCEDURE_COUNT_THREADS through Nextflow}"
+PROCEDURE_COUNT_MEM_LIMIT="${PROCEDURE_COUNT_MEM_LIMIT:?Set PROCEDURE_COUNT_MEM_LIMIT through Nextflow}"
+PROCEDURE_COUNT_MAX_TEMP_SIZE="${PROCEDURE_COUNT_MAX_TEMP_SIZE:?Set PROCEDURE_COUNT_MAX_TEMP_SIZE through Nextflow}"
+DIAGNOSIS_COUNT_THREADS="${DIAGNOSIS_COUNT_THREADS:?Set DIAGNOSIS_COUNT_THREADS through Nextflow}"
+DIAGNOSIS_COUNT_MEM_LIMIT="${DIAGNOSIS_COUNT_MEM_LIMIT:?Set DIAGNOSIS_COUNT_MEM_LIMIT through Nextflow}"
+DIAGNOSIS_COUNT_MAX_TEMP_SIZE="${DIAGNOSIS_COUNT_MAX_TEMP_SIZE:?Set DIAGNOSIS_COUNT_MAX_TEMP_SIZE through Nextflow}"
+VITALS_COUNT_THREADS="${VITALS_COUNT_THREADS:?Set VITALS_COUNT_THREADS through Nextflow}"
+VITALS_COUNT_MEM_LIMIT="${VITALS_COUNT_MEM_LIMIT:?Set VITALS_COUNT_MEM_LIMIT through Nextflow}"
+VITALS_COUNT_MAX_TEMP_SIZE="${VITALS_COUNT_MAX_TEMP_SIZE:?Set VITALS_COUNT_MAX_TEMP_SIZE through Nextflow}"
+MEDICATION_COUNT_THREADS="${MEDICATION_COUNT_THREADS:?Set MEDICATION_COUNT_THREADS through Nextflow}"
+MEDICATION_COUNT_MEM_LIMIT="${MEDICATION_COUNT_MEM_LIMIT:?Set MEDICATION_COUNT_MEM_LIMIT through Nextflow}"
+MEDICATION_COUNT_MAX_TEMP_SIZE="${MEDICATION_COUNT_MAX_TEMP_SIZE:?Set MEDICATION_COUNT_MAX_TEMP_SIZE through Nextflow}"
+PREP_THREADS="${PREP_THREADS:?Set PREP_THREADS through Nextflow}"
+PREP_MEM_LIMIT="${PREP_MEM_LIMIT:?Set PREP_MEM_LIMIT through Nextflow}"
+PREP_MAX_TEMP_SIZE="${PREP_MAX_TEMP_SIZE:?Set PREP_MAX_TEMP_SIZE through Nextflow}"
+MAP_THREADS="${MAP_THREADS:?Set MAP_THREADS through Nextflow}"
+MAP_MEM_LIMIT="${MAP_MEM_LIMIT:?Set MAP_MEM_LIMIT through Nextflow}"
+MAP_MAX_TEMP_SIZE="${MAP_MAX_TEMP_SIZE:?Set MAP_MAX_TEMP_SIZE through Nextflow}"
+DOMAIN_SMALL_THREADS="${DOMAIN_SMALL_THREADS:?Set DOMAIN_SMALL_THREADS through Nextflow}"
+DOMAIN_SMALL_MEM_LIMIT="${DOMAIN_SMALL_MEM_LIMIT:?Set DOMAIN_SMALL_MEM_LIMIT through Nextflow}"
+DOMAIN_SMALL_MAX_TEMP_SIZE="${DOMAIN_SMALL_MAX_TEMP_SIZE:?Set DOMAIN_SMALL_MAX_TEMP_SIZE through Nextflow}"
+DOMAIN_LARGE_THREADS="${DOMAIN_LARGE_THREADS:?Set DOMAIN_LARGE_THREADS through Nextflow}"
+DOMAIN_LARGE_MEM_LIMIT="${DOMAIN_LARGE_MEM_LIMIT:?Set DOMAIN_LARGE_MEM_LIMIT through Nextflow}"
+DOMAIN_LARGE_MAX_TEMP_SIZE="${DOMAIN_LARGE_MAX_TEMP_SIZE:?Set DOMAIN_LARGE_MAX_TEMP_SIZE through Nextflow}"
+MERGE_THREADS="${MERGE_THREADS:?Set MERGE_THREADS through Nextflow}"
+MERGE_MEM_LIMIT="${MERGE_MEM_LIMIT:?Set MERGE_MEM_LIMIT through Nextflow}"
+MERGE_MAX_TEMP_SIZE="${MERGE_MAX_TEMP_SIZE:?Set MERGE_MAX_TEMP_SIZE through Nextflow}"
+FINALIZE_THREADS="${FINALIZE_THREADS:?Set FINALIZE_THREADS through Nextflow}"
+FINALIZE_MEM_LIMIT="${FINALIZE_MEM_LIMIT:?Set FINALIZE_MEM_LIMIT through Nextflow}"
+FINALIZE_MAX_TEMP_SIZE="${FINALIZE_MAX_TEMP_SIZE:?Set FINALIZE_MAX_TEMP_SIZE through Nextflow}"
+COUNT_PARALLEL_JOBS="${COUNT_PARALLEL_JOBS:?Set COUNT_PARALLEL_JOBS through Nextflow}"
+DOMAIN_PARALLEL_JOBS="${DOMAIN_PARALLEL_JOBS:?Set DOMAIN_PARALLEL_JOBS through Nextflow}"
+NUMACTL="${NUMACTL:?Set NUMACTL through Nextflow}"
 
 DUPLICATE_COUNT_SCHEDULE="lab:${LAB_COUNT_THREADS}:${LAB_COUNT_MEM_LIMIT},procedure:${PROCEDURE_COUNT_THREADS}:${PROCEDURE_COUNT_MEM_LIMIT};diagnosis:${DIAGNOSIS_COUNT_THREADS}:${DIAGNOSIS_COUNT_MEM_LIMIT},vitals:${VITALS_COUNT_THREADS}:${VITALS_COUNT_MEM_LIMIT};medication:${MEDICATION_COUNT_THREADS}:${MEDICATION_COUNT_MEM_LIMIT}"
+if [[ "$COUNT_PARALLEL_JOBS" == "1" ]]; then
+  DUPLICATE_COUNT_SCHEDULE="${DUPLICATE_COUNT_SCHEDULE//,/;}"
+fi
 
 STAMP="$(date +%F_%H%M%S)"
 START_EPOCH="$(date +%s)"
@@ -109,8 +131,10 @@ validate_inputs() {
     validate_positive_int "${pair%%:*}" "${pair#*:}"
   done
   [[ -x "$DUCKDB_BIN" ]] || { echo "DuckDB binary is missing or not executable: $DUCKDB_BIN" >&2; exit 2; }
-  command -v python3 >/dev/null 2>&1 || { echo "Python 3 not found" >&2; exit 2; }
-  [[ -x /usr/bin/time ]] || { echo "Required executable not found: /usr/bin/time" >&2; exit 2; }
+  command -v "$PYTHON_BIN" >/dev/null 2>&1 || { echo "Python 3 not found" >&2; exit 2; }
+  "$PYTHON_BIN" -c 'import sys; raise SystemExit(sys.version_info < (3, 10))' || { echo "Python 3.10 or newer is required: $("$PYTHON_BIN" --version 2>&1)" >&2; exit 2; }
+  [[ -f "$RENDERER_ROOT/etl_sql_renderer/__main__.py" ]] || { echo "SQL renderer package not found beneath: $RENDERER_ROOT" >&2; exit 2; }
+  [[ -x "$TIME_BIN" ]] || { echo "Required executable not found: $TIME_BIN" >&2; exit 2; }
   [[ -d "$TNX_DIR" ]] || { echo "Missing TNX_DIR: $TNX_DIR" >&2; exit 2; }
   [[ -f "$SQL_FILE" ]] || { echo "Missing SQL file: $SQL_FILE" >&2; exit 2; }
   [[ -f "$DUPCHECK_DB" ]] || { echo "Missing duplicate-check DB: $DUPCHECK_DB" >&2; exit 2; }
@@ -155,6 +179,17 @@ render_sql() {
   local threads=$4
   local mem_limit=$5
   local selector=${6:-}
+  local spill_name
+  case "$phase" in
+    duplicate_counts) spill_name="${selector^^}_COUNT_MAX_TEMP_SIZE" ;;
+    consolidate) spill_name=COUNT_CONSOLIDATION_MAX_TEMP_SIZE ;;
+    domain)
+      case "$selector" in
+        lab_result|medication_ingredient) spill_name=DOMAIN_LARGE_MAX_TEMP_SIZE ;;
+        *) spill_name=DOMAIN_SMALL_MAX_TEMP_SIZE ;;
+      esac ;;
+    *) spill_name="${phase^^}_MAX_TEMP_SIZE" ;;
+  esac
   local domain=lab_result
   local duplicate_count=lab
   case "$phase" in
@@ -164,161 +199,26 @@ render_sql() {
   local domain_db
   domain_db=$(domain_db_path "$domain")
 
-  python3 - "$SQL_FILE" "$out_sql" "$phase" "$threads" "$mem_limit" "$phase_temp_dir" \
-    "$TNX_DIR" "$DUPCHECK_DB" "$domain_db" "$domain" \
-    "$STAGE_DB" "$duplicate_count" \
-    "$(duplicate_count_db_path lab)" "$(duplicate_count_db_path procedure)" \
-    "$(duplicate_count_db_path diagnosis)" "$(duplicate_count_db_path vitals)" \
-    "$(duplicate_count_db_path medication)" <<'PY_RENDER'
-import re
-import sys
-from pathlib import Path
-
-(
-    template_path,
-    out_path,
-    phase,
-    threads,
-    mem_limit,
-    temp_dir,
-    tnx_dir,
-    dupcheck_db,
-    domain_db,
-    domain_name,
-    stage_db,
-    duplicate_count_name,
-    lab_duplicate_count_db,
-    procedure_duplicate_count_db,
-    diagnosis_duplicate_count_db,
-    vitals_duplicate_count_db,
-    medication_duplicate_count_db,
-) = sys.argv[1:]
-
-text = Path(template_path).read_text()
-
-markers = {
-    "common_end": "-- >>> COMMON END",
-    "duplicate_counts_start": "-- >>> DUPLICATE COUNTS START",
-    "consolidate_start": "-- >>> CONSOLIDATE START",
-    "prep_start": "-- >>> PREP START",
-    "map_start": "-- >>> MAP START",
-    "domain_start": "-- >>> DOMAIN START",
-    "merge_start": "-- >>> MERGE START",
-    "finalize_start": "-- >>> FINALIZE START",
-}
-
-for marker in markers.values():
-    if marker not in text:
-        raise SystemExit(f"SQL template is missing marker {marker}")
-
-common = text[: text.index(markers["common_end"]) + len(markers["common_end"])]
-duplicate_counts = text[text.index(markers["duplicate_counts_start"]): text.index(markers["consolidate_start"])]
-consolidate = text[text.index(markers["consolidate_start"]): text.index(markers["prep_start"])]
-prep = text[text.index(markers["prep_start"]): text.index(markers["map_start"])]
-map_phase = text[text.index(markers["map_start"]): text.index(markers["domain_start"])]
-domain_phase = text[text.index(markers["domain_start"]): text.index(markers["merge_start"])]
-merge_phase = text[text.index(markers["merge_start"]): text.index(markers["finalize_start"])]
-finalize = text[text.index(markers["finalize_start"]):]
-
-phase_map = {
-    "duplicate_counts": duplicate_counts,
-    "consolidate": consolidate,
-    "prep": prep,
-    "map": map_phase,
-    "domain": domain_phase,
-    "merge": merge_phase,
-    "finalize": finalize,
-}
-if phase not in phase_map:
-    raise SystemExit(f"Unknown SQL phase {phase}")
-
-domains = {
-    "lab_result": {
-        "parquet": "lab_result.parquet",
-        "map": "lab_result_rewrite_map",
-        "dedup": "lab_result_dedup",
-        "date_col": "date",
-    },
-    "medication_drug": {
-        "parquet": "medication_drug.parquet",
-        "map": "medication_drug_rewrite_map",
-        "dedup": "medication_drug_dedup",
-        "date_col": "start_date",
-    },
-    "medication_ingredient": {
-        "parquet": "medication_ingredient.parquet",
-        "map": "medication_ingredient_rewrite_map",
-        "dedup": "medication_ingredient_dedup",
-        "date_col": "start_date",
-    },
-    "vitals": {
-        "parquet": "vitals_signs.parquet",
-        "map": "vitals_rewrite_map",
-        "dedup": "vitals_dedup",
-        "date_col": "date",
-    },
-    "diagnosis": {
-        "parquet": "diagnosis.parquet",
-        "map": "diagnosis_rewrite_map",
-        "dedup": "diagnosis_dedup",
-        "date_col": "date",
-    },
-    "procedure": {
-        "parquet": "procedure.parquet",
-        "map": "procedure_rewrite_map",
-        "dedup": "procedure_dedup",
-        "date_col": "date",
-    },
-}
-if domain_name not in domains:
-    raise SystemExit(f"Unsupported domain {domain_name}")
-domain = domains[domain_name]
-
-duplicate_count_defs = {
-    "lab": ("type_2_lab_counts", "['duplicate_group_id', 'patient_id', 'encounter_id', 'start_date', 'total_count', 'date_matched_row_count', 'lab_result_has_rows']"),
-    "procedure": ("type_2_procedure_counts", "['duplicate_group_id', 'patient_id', 'encounter_id', 'start_date', 'total_count', 'date_matched_row_count', 'procedure_has_rows']"),
-    "diagnosis": ("type_2_diagnosis_counts", "['duplicate_group_id', 'patient_id', 'encounter_id', 'start_date', 'total_count', 'date_matched_row_count', 'diagnosis_has_rows']"),
-    "vitals": ("type_2_vitals_counts", "['duplicate_group_id', 'patient_id', 'encounter_id', 'start_date', 'total_count', 'date_matched_row_count', 'vitals_has_rows']"),
-    "medication": ("type_2_medication_counts", "['duplicate_group_id', 'patient_id', 'encounter_id', 'start_date', 'total_count', 'date_matched_row_count', 'medication_drug_has_rows', 'medication_ingredient_has_rows']"),
-}
-if duplicate_count_name not in duplicate_count_defs:
-    raise SystemExit(f"Unsupported duplicate-count domain {duplicate_count_name}")
-
-sql = common + "\n\n" + phase_map[phase]
-
-def sql_quote(value: str) -> str:
-    return value.replace("'", "''")
-
-def replace_one(pattern: str, replacement: str, label: str) -> None:
-    global sql
-    sql, count = re.subn(pattern, lambda _: replacement, sql, flags=re.MULTILINE)
-    if count != 1:
-        raise SystemExit(f"Expected exactly 1 {label} setting in rendered SQL, found {count}")
-
-replace_one(r"^PRAGMA\s+threads\s*=.*;$", f"PRAGMA threads = {int(threads)};", "PRAGMA threads")
-replace_one(r"^PRAGMA\s+memory_limit\s*=.*;$", f"PRAGMA memory_limit = '{sql_quote(mem_limit)}';", "PRAGMA memory_limit")
-replace_one(r"^PRAGMA\s+temp_directory\s*=.*;$", f"PRAGMA temp_directory = '{sql_quote(temp_dir)}';", "PRAGMA temp_directory")
-replace_one(r"^SET\s+VARIABLE\s+tnx_dir\s*=.*;$", f"SET VARIABLE tnx_dir = '{sql_quote(tnx_dir)}';", "SET VARIABLE tnx_dir")
-
-sql = sql.replace("__DUPCHECK_DB__", sql_quote(dupcheck_db))
-sql = sql.replace("__STAGE_DB__", sql_quote(stage_db))
-sql = sql.replace("__DOMAIN_DB__", sql_quote(domain_db))
-sql = sql.replace("__DOMAIN_NAME__", domain_name)
-sql = sql.replace("__DOMAIN_PARQUET__", domain["parquet"])
-sql = sql.replace("__DOMAIN_MAP__", domain["map"])
-sql = sql.replace("__DOMAIN_DEDUP__", domain["dedup"])
-sql = sql.replace("__DOMAIN_DATE_COL__", domain["date_col"])
-sql = sql.replace("__DUPLICATE_COUNT_NAME__", duplicate_count_name)
-sql = sql.replace("__DUPLICATE_COUNT_TABLE__", duplicate_count_defs[duplicate_count_name][0])
-sql = sql.replace("__DUPLICATE_COUNT_COLUMNS__", duplicate_count_defs[duplicate_count_name][1])
-sql = sql.replace("__LAB_DUPLICATE_COUNT_DB__", sql_quote(lab_duplicate_count_db))
-sql = sql.replace("__PROCEDURE_DUPLICATE_COUNT_DB__", sql_quote(procedure_duplicate_count_db))
-sql = sql.replace("__DIAGNOSIS_DUPLICATE_COUNT_DB__", sql_quote(diagnosis_duplicate_count_db))
-sql = sql.replace("__VITALS_DUPLICATE_COUNT_DB__", sql_quote(vitals_duplicate_count_db))
-sql = sql.replace("__MEDICATION_DUPLICATE_COUNT_DB__", sql_quote(medication_duplicate_count_db))
-
-Path(out_path).write_text(sql)
-PY_RENDER
+  PYTHONPATH="$RENDERER_ROOT${PYTHONPATH:+:$PYTHONPATH}" \
+    "$PYTHON_BIN" -m etl_sql_renderer deduplication \
+    --template "$SQL_FILE" \
+    --output "$out_sql" \
+    --phase "$phase" \
+    --threads "$threads" \
+    --memory-limit "$mem_limit" \
+    --max-temp-size "${!spill_name}" \
+    --temp-dir "$phase_temp_dir" \
+    --tnx-dir "$TNX_DIR" \
+    --duplicate-check-db "$DUPCHECK_DB" \
+    --stage-db "$STAGE_DB" \
+    --domain "$domain" \
+    --domain-db "$domain_db" \
+    --duplicate-count-domain "$duplicate_count" \
+    --lab-count-db "$(duplicate_count_db_path lab)" \
+    --procedure-count-db "$(duplicate_count_db_path procedure)" \
+    --diagnosis-count-db "$(duplicate_count_db_path diagnosis)" \
+    --vitals-count-db "$(duplicate_count_db_path vitals)" \
+    --medication-count-db "$(duplicate_count_db_path medication)"
 }
 
 run_duckdb_phase() {
@@ -340,12 +240,12 @@ run_duckdb_phase() {
   log "Starting phase=$phase db=$db_path sql=$sql_path"
 
   local -a duckdb_cmd=("$DUCKDB_BIN" "$db_path" -bail -f "$sql_path")
-  if [[ "$NUMACTL" == "1" ]] && command -v numactl >/dev/null 2>&1; then
-    duckdb_cmd=(numactl --interleave=all "${duckdb_cmd[@]}")
+  if [[ "$NUMACTL" == "1" ]]; then
+    duckdb_cmd=("$NUMACTL_BIN" "--interleave=$NUMA_NODES" "${duckdb_cmd[@]}")
   fi
 
   set +e
-  /usr/bin/time -o "$time_output" -f 'elapsed_sec=%e cpu_pct=%P max_rss_kb=%M' \
+  "$TIME_BIN" -o "$time_output" -f 'elapsed_sec=%e cpu_pct=%P max_rss_kb=%M' \
     "${duckdb_cmd[@]}" </dev/null >"$run_output" 2>&1
   cmd_status=$?
   set -e
@@ -392,12 +292,20 @@ run_duplicate_counts() {
   local -a pids
   log "Starting duplicate-count wave: lab=$LAB_COUNT_THREADS/$LAB_COUNT_MEM_LIMIT procedure=$PROCEDURE_COUNT_THREADS/$PROCEDURE_COUNT_MEM_LIMIT"
   run_one_duplicate_count lab "$LAB_COUNT_THREADS" "$LAB_COUNT_MEM_LIMIT" & pids+=("$!")
+  if [[ "$COUNT_PARALLEL_JOBS" == "1" ]]; then
+    wait_wave "${pids[@]}"
+    pids=()
+  fi
   run_one_duplicate_count procedure "$PROCEDURE_COUNT_THREADS" "$PROCEDURE_COUNT_MEM_LIMIT" & pids+=("$!")
   wait_wave "${pids[@]}"
 
   pids=()
   log "Starting duplicate-count wave: diagnosis=$DIAGNOSIS_COUNT_THREADS/$DIAGNOSIS_COUNT_MEM_LIMIT vitals=$VITALS_COUNT_THREADS/$VITALS_COUNT_MEM_LIMIT"
   run_one_duplicate_count diagnosis "$DIAGNOSIS_COUNT_THREADS" "$DIAGNOSIS_COUNT_MEM_LIMIT" & pids+=("$!")
+  if [[ "$COUNT_PARALLEL_JOBS" == "1" ]]; then
+    wait_wave "${pids[@]}"
+    pids=()
+  fi
   run_one_duplicate_count vitals "$VITALS_COUNT_THREADS" "$VITALS_COUNT_MEM_LIMIT" & pids+=("$!")
   wait_wave "${pids[@]}"
 
@@ -506,7 +414,7 @@ run_finalize() {
 
 log_validation_metrics() {
   log "Final deduplication validation metrics:"
-  "$DUCKDB_BIN" -readonly "$WORK_DB_FILE" -box -c "
+  "${query_cmd[@]}" -readonly "$WORK_DB_FILE" -box -c "
 SELECT step, metric, metric_value
 FROM dedup.deduplication_validation_metrics
 ORDER BY
@@ -544,8 +452,20 @@ cleanup() {
 validate_run_root
 rm -rf "$RUN_ROOT"
 rm -f "$WORK_DB_FILE" "$WORK_DB_FILE.wal"
-trap cleanup EXIT INT TERM HUP
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
 mkdir -p "$LOG_DIR" "$PHASE_SQL_DIR" "$DUCKDB_TEMP_DIR" "$WORKDIR" "$DOMAIN_DB_DIR" "$DUPLICATE_COUNT_DB_DIR" "$(dirname "$DB_FILE")" "$(dirname "$STAGE_DB")" "$TEMP_BASE"
+
+# Resource settings for metadata queries and checkpoints outside rendered SQL.
+query_cmd=("$DUCKDB_BIN" -cmd "SET threads = $FINALIZE_THREADS;
+SET memory_limit = '$FINALIZE_MEM_LIMIT';
+SET max_temp_directory_size = '$FINALIZE_MAX_TEMP_SIZE';
+SET temp_directory = '${DUCKDB_TEMP_DIR//\'/\'\'}';")
+if [[ "$NUMACTL" == "1" ]]; then
+  query_cmd=("$NUMACTL_BIN" "--interleave=$NUMA_NODES" "${query_cmd[@]}")
+fi
 
 ###############################################################################
 # Input and requirement validation
@@ -607,7 +527,7 @@ run_finalize
 ###############################################################################
 
 [[ -s "$WORK_DB_FILE" ]] || { log "Expected staged database was not produced: $WORK_DB_FILE"; exit 1; }
-"$DUCKDB_BIN" "$WORK_DB_FILE" -c "CHECKPOINT;" </dev/null >>"$LOG_FILE" 2>&1
+"${query_cmd[@]}" "$WORK_DB_FILE" -c "CHECKPOINT;" </dev/null >>"$LOG_FILE" 2>&1
 [[ ! -e "$WORK_DB_FILE.wal" ]] || { log "Staged database WAL remains after checkpoint: $WORK_DB_FILE.wal"; exit 1; }
 log_validation_metrics
 mv -f "$WORK_DB_FILE" "$DB_FILE"
@@ -622,4 +542,3 @@ log "TriNetX deduplication completed successfully"
 log "End: $(date --iso-8601=seconds)"
 log "Elapsed seconds: $((END_EPOCH - START_EPOCH))"
 log "Final output: $DB_FILE (bytes=$(file_bytes "$DB_FILE"))"
-

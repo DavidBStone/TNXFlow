@@ -53,6 +53,7 @@ NEXTFLOW_DIR=""
 NEXTFLOW_WORK_DIR=""
 NEXTFLOW_CACHE_DIR=""
 DUCKDB_BIN=""
+CONFIG_SNAPSHOT=""
 STEPS_ARG=""
 REASON_ARG=""
 EXIT_STATUS_ARG=""
@@ -79,6 +80,7 @@ while [[ $# -gt 0 ]]; do
     --nextflow-work-dir) NEXTFLOW_WORK_DIR="$2"; shift 2 ;;
     --nextflow-cache-dir) NEXTFLOW_CACHE_DIR="$2"; shift 2 ;;
     --duckdb-bin) DUCKDB_BIN="$2"; shift 2 ;;
+    --config-snapshot) CONFIG_SNAPSHOT="$2"; shift 2 ;;
     --steps) STEPS_ARG="$2"; shift 2 ;;
     --reason) REASON_ARG="$2"; shift 2 ;;
     --exit-status) EXIT_STATUS_ARG="$2"; shift 2 ;;
@@ -777,6 +779,8 @@ write_state_file() {
     write_text_field vocab_mtimes "$snapshot_vocab_mtimes"
     write_text_field raw_metadata_mtimes "$snapshot_raw_metadata_mtimes"
     write_text_field configuration_key "$(configuration_key "$step")"
+    write_text_field config_snapshot "$CONFIG_SNAPSHOT"
+    write_text_field paths_config_version "1"
     write_text_field state_key "$snapshot_state_key"
     write_text_field previous_state_key "$snapshot_previous_state_key"
     write_text_field output_file_sizes "$snapshot_output_sizes"

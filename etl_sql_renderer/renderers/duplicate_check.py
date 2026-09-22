@@ -15,6 +15,7 @@ class Settings:
     threads: int
     memory_limit: str
     temp_dir: str
+    max_temp_size: str
     tnx_dir: str
 
 
@@ -24,6 +25,7 @@ def render_sql(template: str, settings: Settings) -> str:
         threads=settings.threads,
         memory_limit=settings.memory_limit,
         temp_dir=settings.temp_dir,
+        max_temp_size=settings.max_temp_size,
         spaced_equals=False,
     )
     text = replace_regex_once(

@@ -30,6 +30,7 @@ def _render_duplicate_check(args: argparse.Namespace) -> None:
         threads=args.threads,
         memory_limit=args.memory_limit,
         temp_dir=args.temp_dir,
+        max_temp_size=args.max_temp_size,
         tnx_dir=args.tnx_dir,
     )
     template = Path(args.template).read_text()
@@ -42,6 +43,7 @@ def _render_deduplication(args: argparse.Namespace) -> None:
         threads=args.threads,
         memory_limit=args.memory_limit,
         temp_dir=args.temp_dir,
+        max_temp_size=args.max_temp_size,
         tnx_dir=args.tnx_dir,
         duplicate_check_db=args.duplicate_check_db,
         stage_db=args.stage_db,
@@ -64,6 +66,7 @@ def _render_build_cdm(args: argparse.Namespace) -> None:
         threads=args.threads,
         memory_limit=args.memory_limit,
         temp_dir=args.temp_dir,
+        max_temp_size=args.max_temp_size,
         tnx_dir=args.tnx_dir,
         source_db=args.source_db,
         vocab_dir=args.vocab_dir,
@@ -141,6 +144,7 @@ def _add_runtime_settings(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--threads", required=True, type=_positive_int)
     parser.add_argument("--memory-limit", required=True, type=_nonempty)
     parser.add_argument("--temp-dir", required=True, type=_nonempty)
+    parser.add_argument("--max-temp-size", required=True, type=_nonempty)
 
 
 def _add_duplicate_check_parser(subparsers: argparse._SubParsersAction) -> None:
@@ -228,7 +232,6 @@ def _add_final_omop_build_parser(subparsers: argparse._SubParsersAction) -> None
     parser.add_argument("--output-db", required=True, type=_nonempty)
     parser.add_argument("--run-id", required=True, type=_nonempty)
     _add_runtime_settings(parser)
-    parser.add_argument("--max-temp-size", required=True, type=_nonempty)
     parser.set_defaults(handler=_render_final_omop_build)
 
 

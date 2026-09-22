@@ -82,9 +82,10 @@ def replace_runtime_settings(
     threads: int,
     memory_limit: str,
     temp_dir: str,
+    max_temp_size: str,
     spaced_equals: bool = True,
 ) -> str:
-    """Replace the three DuckDB runtime PRAGMAs shared by all renderers."""
+    """Replace DuckDB runtime settings shared by all renderers."""
     separator = " = " if spaced_equals else "="
     text = replace_regex_once(
         text,
@@ -98,11 +99,17 @@ def replace_runtime_settings(
         f"PRAGMA memory_limit{separator}'{sql_quote(memory_limit)}';",
         "PRAGMA memory_limit",
     )
-    return replace_regex_once(
+    text = replace_regex_once(
         text,
         r"^PRAGMA\s+temp_directory\s*=.*;$",
         f"PRAGMA temp_directory{separator}'{sql_quote(temp_dir)}';",
         "PRAGMA temp_directory",
+    )
+    return replace_regex_once(
+        text,
+        r"^SET\s+max_temp_directory_size\s*=.*;$",
+        f"SET max_temp_directory_size = '{sql_quote(max_temp_size)}';",
+        "max_temp_directory_size",
     )
 
 

@@ -8,6 +8,10 @@ set -euo pipefail
 # Packages the CDM build as a standalone final OMOP DuckDB database.
 [[ $# -eq 0 ]] || { echo "This wrapper accepts no command-line arguments; run it through Nextflow." >&2; exit 2; }
 
+NUMACTL_BIN="${NUMACTL_BIN:?Set NUMACTL_BIN through Nextflow}"
+NUMA_NODES="${NUMA_NODES?Set NUMA_NODES through Nextflow}"
+PYTHON_BIN="${PYTHON_BIN:?Set PYTHON_BIN through Nextflow}"
+
 RENDERER_ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 STAMP="$(date +%F_%H%M%S)"
 START_EPOCH="$(date +%s)"
@@ -20,13 +24,13 @@ SQL_FILE="${SQL_FILE:?Set SQL_FILE through Nextflow}"
 LOG_DIR="${LOG_DIR:?Set LOG_DIR through Nextflow}"
 DUCKDB_BIN="${DUCKDB_BIN:?Set DUCKDB_BIN through Nextflow}"
 
-THREADS="${THREADS:-48}"
-MEM_LIMIT="${MEM_LIMIT:-480GB}"
-MAX_TEMP_SIZE="${MAX_TEMP_SIZE:-3200GB}"
+THREADS="${THREADS:?Set THREADS through Nextflow}"
+MEM_LIMIT="${MEM_LIMIT:?Set MEM_LIMIT through Nextflow}"
+MAX_TEMP_SIZE="${MAX_TEMP_SIZE:?Set MAX_TEMP_SIZE through Nextflow}"
 TEMP_BASE="${TEMP_BASE:?Set TEMP_BASE through Nextflow}"
 TEMP_DIR="$TEMP_BASE/final_omop_${STAMP}_$$"
 
-NUMACTL="${NUMACTL:-1}"
+NUMACTL="${NUMACTL:?Set NUMACTL through Nextflow}"
 RUN_ID="${RUN_ID:-final_omop_${STAMP}_$$}"
 LOG_FILE="$LOG_DIR/final_omop_build_${STAMP}.log"
 
@@ -97,8 +101,8 @@ mkdir -p "$WORKDIR" "$DUCKDB_TEMP_DIR"
 ###############################################################################
 
 [[ -x "$DUCKDB_BIN" ]] || { echo "DuckDB binary is missing or not executable: $DUCKDB_BIN" >&2; exit 2; }
-command -v python3 >/dev/null 2>&1 || { echo "Python 3 not found" >&2; exit 2; }
-python3 -c 'import sys; raise SystemExit(sys.version_info < (3, 10))' || { echo "Python 3.10 or newer is required: $(python3 --version 2>&1)" >&2; exit 2; }
+command -v "$PYTHON_BIN" >/dev/null 2>&1 || { echo "Python 3 not found" >&2; exit 2; }
+"$PYTHON_BIN" -c 'import sys; raise SystemExit(sys.version_info < (3, 10))' || { echo "Python 3.10 or newer is required: $("$PYTHON_BIN" --version 2>&1)" >&2; exit 2; }
 [[ -f "$RENDERER_ROOT/etl_sql_renderer/__main__.py" ]] || { echo "SQL renderer package not found beneath: $RENDERER_ROOT" >&2; exit 2; }
 [[ "$THREADS" =~ ^[1-9][0-9]*$ ]] || { echo "THREADS must be a positive integer" >&2; exit 2; }
 for path in "$RAW_DIR" "$VOCAB_DIR"; do
@@ -123,7 +127,7 @@ fi
 ###############################################################################
 
 PYTHONPATH="$RENDERER_ROOT${PYTHONPATH:+:$PYTHONPATH}" \
-  python3 -m etl_sql_renderer final-omop-build \
+  "$PYTHON_BIN" -m etl_sql_renderer final-omop-build \
   --template "$SQL_FILE" \
   --output "$RENDERED_SQL" \
   --source-db "$SRC_DB" \
@@ -137,8 +141,8 @@ PYTHONPATH="$RENDERER_ROOT${PYTHONPATH:+:$PYTHONPATH}" \
   --max-temp-size "$MAX_TEMP_SIZE"
 
 duckdb_cmd=("$DUCKDB_BIN" "$WORK_DB" -bail -f "$RENDERED_SQL")
-if [[ "$NUMACTL" == "1" ]] && command -v numactl >/dev/null 2>&1; then
-  duckdb_cmd=(numactl --interleave=all "${duckdb_cmd[@]}")
+if [[ "$NUMACTL" == "1" ]]; then
+  duckdb_cmd=("$NUMACTL_BIN" "--interleave=$NUMA_NODES" "${duckdb_cmd[@]}")
 fi
 
 ###############################################################################

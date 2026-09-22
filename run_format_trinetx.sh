@@ -3,7 +3,7 @@ set -euo pipefail
 
 ###############################################################################
 # TriNetX CSV -> curated Parquet using DuckDB and format_trinetx.sql.
-# Configuration may be overridden through the environment variables below.
+# Resolved configuration is supplied by Nextflow.
 ###############################################################################
 
 ###############################################################################
@@ -11,6 +11,11 @@ set -euo pipefail
 ###############################################################################
 
 [[ $# -eq 0 ]] || { echo "This wrapper accepts no command-line arguments; run it through Nextflow." >&2; exit 2; }
+
+NUMACTL_BIN="${NUMACTL_BIN:?Set NUMACTL_BIN through Nextflow}"
+NUMA_NODES="${NUMA_NODES?Set NUMA_NODES through Nextflow}"
+MAX_TEMP_SIZE="${MAX_TEMP_SIZE:?Set MAX_TEMP_SIZE through Nextflow}"
+TIME_BIN="${TIME_BIN:?Set TIME_BIN through Nextflow}"
 
 STAMP="$(date +%F_%H%M%S)"
 start_epoch="$(date +%s)"
@@ -23,10 +28,10 @@ SQL_FILE="${SQL_FILE:?Set SQL_FILE through Nextflow}"
 DUCKDB_BIN="${DUCKDB_BIN:?Set DUCKDB_BIN through Nextflow}"
 DATE_SUFFIX="${DATE_SUFFIX:-_yyyymm}"
 
-THREADS="${THREADS:-96}"
-MEMORY_LIMIT="${MEMORY_LIMIT:-500GB}"
-JOBS="${JOBS:-1}"
-NUMACTL="${NUMACTL:-1}"
+THREADS="${THREADS:?Set THREADS through Nextflow}"
+MEMORY_LIMIT="${MEMORY_LIMIT:?Set MEMORY_LIMIT through Nextflow}"
+JOBS="${JOBS:?Set JOBS through Nextflow}"
+NUMACTL="${NUMACTL:?Set NUMACTL through Nextflow}"
 
 ALL_TABLES=(patient oncology_treatment tumor vitals_signs tumor_properties chemo_lines genomic medication_drug medication_ingredient lab_result encounter diagnosis procedure)
 if [[ -n "${TABLES:-}" ]]; then
@@ -75,12 +80,11 @@ trap cleanup EXIT INT TERM HUP
 [[ "$THREADS" =~ ^[1-9][0-9]*$ ]] || { log "ERROR: THREADS must be a positive integer: $THREADS"; exit 1; }
 [[ "$JOBS" =~ ^[1-9][0-9]*$ ]] || { log "ERROR: JOBS must be a positive integer: $JOBS"; exit 1; }
 (( ${#TABLE_LIST[@]} > 0 )) || { log "ERROR: no input tables selected"; exit 1; }
-[[ -x /usr/bin/time ]] || { log "ERROR: required executable not found: /usr/bin/time"; exit 1; }
+[[ -x "$TIME_BIN" ]] || { log "ERROR: required executable not found: $TIME_BIN"; exit 1; }
 
 if ! command -v "$DUCKDB_BIN" >/dev/null 2>&1; then
   log "ERROR: duckdb CLI not found: $DUCKDB_BIN"
-  log "Set DUCKDB_BIN to your installed path, e.g.:"
-  log "DUCKDB_BIN=\"$HOME/.duckdb/cli/1.4.4/duckdb\" $0"
+  log "Set executables.duckdb in machine.yaml to your installed path."
   exit 1
 fi
 
@@ -198,6 +202,7 @@ render_sql() {
   local csv=$1
   local out_tmp=$2
   local rendered_sql=$3
+  local spill_dir=$4
   local columns_schema select_list template
 
   columns_schema="$(build_columns_schema)"
@@ -206,7 +211,8 @@ render_sql() {
 
   template="${template//__THREADS__/$THREADS}"
   template="${template//__MEMORY_LIMIT__/$MEMORY_LIMIT}"
-  template="${template//__TMPDIR__/$(sql_quote "$TMPDIR")}"
+  template="${template//__MAX_TEMP_SIZE__/$MAX_TEMP_SIZE}"
+  template="${template//__TMPDIR__/$(sql_quote "$spill_dir")}"
   template="${template//__CSV__/$(sql_quote "$csv")}"
   template="${template//__OUT_TMP__/$(sql_quote "$out_tmp")}"
   template="${template//__COLUMNS_SCHEMA__/$columns_schema}"
@@ -233,23 +239,26 @@ run_table() {
     echo "RENDERED_SQL: ${rendered_sql}"
   } >>"$LOG_FILE"
 
-  render_sql "$csv" "$out_tmp" "$rendered_sql"
+  local spill_dir="$TMPDIR/spill_$table"
+  mkdir -p "$spill_dir"
+  render_sql "$csv" "$out_tmp" "$rendered_sql" "$spill_dir"
 
   local sql_text
   sql_text="$(<"$rendered_sql")"
   rm -f "$rendered_sql"
 
   local duckdb_cmd=("$DUCKDB_BIN" -unsigned -c "$sql_text")
-  if [[ "$NUMACTL" == "1" ]] && command -v numactl >/dev/null 2>&1; then
-    duckdb_cmd=(numactl --interleave=all "${duckdb_cmd[@]}")
+  if [[ "$NUMACTL" == "1" ]]; then
+    duckdb_cmd=("$NUMACTL_BIN" "--interleave=$NUMA_NODES" "${duckdb_cmd[@]}")
   fi
 
   set +e
-  /usr/bin/time -f "elapsed_sec=%e cpu_pct=%P max_rss_kb=%M" \
+  "$TIME_BIN" -f "elapsed_sec=%e cpu_pct=%P max_rss_kb=%M" \
     "${duckdb_cmd[@]}" >>"$LOG_FILE" 2>&1
   local rc=$?
   set -e
 
+  rm -rf -- "$spill_dir"
   if [[ $rc -ne 0 ]]; then
     log "FAIL ${table} (rc=${rc})"
     rm -f "$out_tmp"

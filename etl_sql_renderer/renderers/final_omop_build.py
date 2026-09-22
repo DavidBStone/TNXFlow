@@ -5,7 +5,6 @@ from dataclasses import dataclass
 from ..common import (
     ensure_no_placeholders,
     replace_known_literals,
-    replace_regex_once,
     replace_runtime_settings,
     sql_quote,
 )
@@ -30,13 +29,7 @@ def render_sql(template: str, settings: Settings) -> str:
         threads=settings.threads,
         memory_limit=settings.memory_limit,
         temp_dir=settings.temp_dir,
-    )
-    text = replace_regex_once(
-        text,
-        r"^SET\s+max_temp_directory_size\s*=.*;$",
-        "SET max_temp_directory_size = "
-        f"'{sql_quote(settings.max_temp_size)}';",
-        "max_temp_directory_size",
+        max_temp_size=settings.max_temp_size,
     )
     text = replace_known_literals(
         text,

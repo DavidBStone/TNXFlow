@@ -8,6 +8,10 @@ set -euo pipefail
 # Runs OHDSI DataQualityDashboard against the final OMOP database.
 [[ $# -eq 0 ]] || { echo "This wrapper accepts no command-line arguments; run it through Nextflow." >&2; exit 2; }
 
+NUMACTL_BIN="${NUMACTL_BIN:?Set NUMACTL_BIN through Nextflow}"
+NUMA_NODES="${NUMA_NODES?Set NUMA_NODES through Nextflow}"
+RSCRIPT_BIN="${RSCRIPT_BIN:?Set RSCRIPT_BIN through Nextflow}"
+
 STAMP="$(date +%F_%H%M%S)"
 
 OMOP_DIR="${OMOP_DIR:?Set OMOP_DIR through Nextflow}"
@@ -21,13 +25,13 @@ VOCAB_SCHEMA="${VOCAB_SCHEMA:-vocab}"
 RESULTS_SCHEMA="${RESULTS_SCHEMA:-dqd_results}"
 RESULTS_TABLE="${RESULTS_TABLE:-dqdashboard_results}"
 
-DQD_THREADS="${DQD_THREADS:-1}"
-DUCKDB_THREADS="${DUCKDB_THREADS:-${THREADS:-48}}"
-DUCKDB_MEMORY_LIMIT="${DUCKDB_MEMORY_LIMIT:-${MEM_LIMIT:-480GB}}"
-DUCKDB_MAX_TEMP_SIZE="${DUCKDB_MAX_TEMP_SIZE:-${MAX_TEMP_SIZE:-3200GB}}"
+DQD_THREADS="${DQD_THREADS:?Set DQD_THREADS through Nextflow}"
+DUCKDB_THREADS="${DUCKDB_THREADS:?Set DUCKDB_THREADS through Nextflow}"
+DUCKDB_MEMORY_LIMIT="${DUCKDB_MEMORY_LIMIT:?Set DUCKDB_MEMORY_LIMIT through Nextflow}"
+DUCKDB_MAX_TEMP_SIZE="${DUCKDB_MAX_TEMP_SIZE:?Set DUCKDB_MAX_TEMP_SIZE through Nextflow}"
 TEMP_BASE="${TEMP_BASE:?Set TEMP_BASE through Nextflow}"
-NUMACTL="${NUMACTL:-1}"
-KEEP_TEMP="${KEEP_TEMP:-0}"
+NUMACTL="${NUMACTL:?Set NUMACTL through Nextflow}"
+KEEP_TEMP="${KEEP_TEMP:?Set KEEP_TEMP through Nextflow}"
 RUN_ID="${RUN_ID:-dqd_${STAMP}_$$}"
 LOG_FILE="$LOG_DIR/omop_data_quality_check_${STAMP}.log"
 DQD_JSON_FILE="$DQD_OUTPUT_DIR/dqd_results_${RUN_ID}.json"
@@ -68,7 +72,7 @@ log() {
 # Input and requirement validation
 ###############################################################################
 
-command -v Rscript >/dev/null 2>&1 || { echo "Rscript not found" >&2; exit 2; }
+command -v "$RSCRIPT_BIN" >/dev/null 2>&1 || { echo "Rscript not found" >&2; exit 2; }
 [[ -f "$DB_FILE" ]] || { echo "Missing DB_FILE: $DB_FILE" >&2; exit 2; }
 [[ -f "$R_SCRIPT" ]] || { echo "Missing R_SCRIPT: $R_SCRIPT" >&2; exit 2; }
 
@@ -83,9 +87,9 @@ export DQD_JSON_FILE DQD_CSV_FILE
 export DUCKDB_EXTENSION_DIR
 export TMPDIR="$TEMP_DIR"
 
-cmd=(Rscript --vanilla "$R_SCRIPT")
-if [[ "$NUMACTL" == "1" ]] && command -v numactl >/dev/null 2>&1; then
-  cmd=(numactl --interleave=all "${cmd[@]}")
+cmd=("$RSCRIPT_BIN" --vanilla "$R_SCRIPT")
+if [[ "$NUMACTL" == "1" ]]; then
+  cmd=("$NUMACTL_BIN" "--interleave=$NUMA_NODES" "${cmd[@]}")
 fi
 
 ###############################################################################

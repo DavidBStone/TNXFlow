@@ -72,7 +72,7 @@ Thumbs.db
 Archive/
 
 # --- Local project-development documents ---
-Deduplication_types_summary.md
+potential_deduplication_types_summary.md
 ETL_pipeline_fig.txt
 FULL_Trinetx_OMOP_database_description.txt
 deduplication_logic.md
@@ -88,6 +88,8 @@ ETL_Repo_directory_structure.txt
 *_default.yaml
 *_specific.yaml
 OHDSI_v5_ETL_RULE_CATALOG.txt
+datadictionary.pdf
+
 
 *.status
 
@@ -100,3 +102,6 @@ nextflow_etl/nextflow_work/
 
 # Default local ETL outputs and run snapshots
 /etl_output*/
+
+# Incomplete local compliance working document
+/compliance.md

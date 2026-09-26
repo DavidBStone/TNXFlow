@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from ..common import (
     ensure_no_placeholders,
     replace_known_literals,
+    replace_regex_once,
     replace_runtime_settings,
     sql_quote,
 )
@@ -12,6 +13,7 @@ from ..common import (
 
 @dataclass(frozen=True)
 class Settings:
+    cdm_policies: dict[str, bool]
     source_db: str
     raw_dir: str
     vocab_dir: str
@@ -24,6 +26,9 @@ class Settings:
 
 
 def render_sql(template: str, settings: Settings) -> str:
+    value = settings.cdm_policies.get("reject_invalid_observation_periods")
+    if type(value) is not bool:
+        raise ValueError("reject_invalid_observation_periods policy must be boolean")
     text = replace_runtime_settings(
         template,
         threads=settings.threads,
@@ -40,5 +45,11 @@ def render_sql(template: str, settings: Settings) -> str:
             "__OUT_DB__": sql_quote(settings.output_db),
             "__RUN_ID__": sql_quote(settings.run_id),
         },
+    )
+    text = replace_regex_once(
+        text,
+        r"^SET\s+VARIABLE\s+rule_03_enabled\s*=.*;$",
+        f"SET VARIABLE rule_03_enabled = {'true' if value else 'false'};",
+        "rule_03_enabled",
     )
     return ensure_no_placeholders(text)

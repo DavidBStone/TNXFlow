@@ -26,12 +26,14 @@ LOG_DIR="${LOG_DIR:?Set LOG_DIR through Nextflow}"
 LOG_FILE="${LOG_DIR}/format_${STAMP}.log"
 SQL_FILE="${SQL_FILE:?Set SQL_FILE through Nextflow}"
 DUCKDB_BIN="${DUCKDB_BIN:?Set DUCKDB_BIN through Nextflow}"
-DATE_SUFFIX="${DATE_SUFFIX:-_yyyymm}"
 
 THREADS="${THREADS:?Set THREADS through Nextflow}"
 MEMORY_LIMIT="${MEMORY_LIMIT:?Set MEMORY_LIMIT through Nextflow}"
 JOBS="${JOBS:?Set JOBS through Nextflow}"
 NUMACTL="${NUMACTL:?Set NUMACTL through Nextflow}"
+RULE_01_ENABLED="${RULE_01_ENABLED:?Set RULE_01_ENABLED through Nextflow}"
+RULE_02_ENABLED="${RULE_02_ENABLED:?Set RULE_02_ENABLED through Nextflow}"
+RULE_05_ENABLED="${RULE_05_ENABLED:?Set RULE_05_ENABLED through Nextflow}"
 
 ALL_TABLES=(patient oncology_treatment tumor vitals_signs tumor_properties chemo_lines genomic medication_drug medication_ingredient lab_result encounter diagnosis procedure)
 if [[ -n "${TABLES:-}" ]]; then
@@ -79,6 +81,9 @@ trap cleanup EXIT INT TERM HUP
 [[ -w "$TMPDIR" ]] || { log "ERROR: temporary directory is not writable: $TMPDIR"; exit 1; }
 [[ "$THREADS" =~ ^[1-9][0-9]*$ ]] || { log "ERROR: THREADS must be a positive integer: $THREADS"; exit 1; }
 [[ "$JOBS" =~ ^[1-9][0-9]*$ ]] || { log "ERROR: JOBS must be a positive integer: $JOBS"; exit 1; }
+[[ "$RULE_01_ENABLED" =~ ^[01]$ ]] || { log "ERROR: RULE_01_ENABLED must be 0 or 1"; exit 1; }
+[[ "$RULE_02_ENABLED" =~ ^[01]$ ]] || { log "ERROR: RULE_02_ENABLED must be 0 or 1"; exit 1; }
+[[ "$RULE_05_ENABLED" =~ ^[01]$ ]] || { log "ERROR: RULE_05_ENABLED must be 0 or 1"; exit 1; }
 (( ${#TABLE_LIST[@]} > 0 )) || { log "ERROR: no input tables selected"; exit 1; }
 [[ -x "$TIME_BIN" ]] || { log "ERROR: required executable not found: $TIME_BIN"; exit 1; }
 
@@ -94,6 +99,9 @@ if [[ ! -f "$SQL_FILE" ]]; then
 fi
 
 for table in "${TABLE_LIST[@]}"; do
+  if [[ "$RULE_05_ENABLED" == "0" ]]; then
+    case "$table" in oncology_treatment|tumor|tumor_properties|chemo_lines|genomic) continue ;; esac
+  fi
   [[ -f "$IN_DIR/$table.csv" ]] || { log "ERROR: input CSV not found: $IN_DIR/$table.csv"; exit 1; }
 done
 
@@ -110,7 +118,6 @@ sql_quote() {
 set_table_metadata() {
   local table=$1
   cols=()
-  date_cols=()
 
   case "$table" in
     patient)
@@ -124,11 +131,9 @@ set_table_metadata() {
       ;;
     vitals_signs)
       cols=(patient_id encounter_id code_system code date value text_value units_of_measure derived_by_TriNetX source_id)
-      date_cols=(date)
       ;;
     tumor_properties)
       cols=(patient_id diagnosis_date observation_date tumor_site_code_system tumor_site_code morphology_code_system morphology_code tumor_property_code_system tumor_property_code derived_by_TriNetX source_id)
-      date_cols=(diagnosis_date observation_date)
       ;;
     chemo_lines)
       cols=(patient_id start_date line derived_by_TriNetX source_id)
@@ -138,27 +143,21 @@ set_table_metadata() {
       ;;
     medication_drug)
       cols=(patient_id encounter_id unique_id code_system code start_date route brand strength quantity_dispensed days_supply derived_by_TriNetX source_id)
-      date_cols=(start_date)
       ;;
     medication_ingredient)
       cols=(patient_id encounter_id unique_id code_system code start_date route brand strength derived_by_TriNetX source_id)
-      date_cols=(start_date)
       ;;
     lab_result)
       cols=(patient_id encounter_id code_system code date lab_result_num_val lab_result_text_val units_of_measure derived_by_TriNetX source_id)
-      date_cols=(date)
       ;;
     encounter)
       cols=(encounter_id patient_id start_date end_date type start_date_derived_by_TriNetX end_date_derived_by_TriNetX derived_by_TriNetX source_id)
-      date_cols=(start_date end_date)
       ;;
     diagnosis)
       cols=(patient_id encounter_id code_system code principal_diagnosis_indicator admitting_diagnosis reason_for_visit date derived_by_TriNetX source_id)
-      date_cols=(date)
       ;;
     procedure)
       cols=(patient_id encounter_id code_system code principal_procedure_indicator date derived_by_TriNetX source_id)
-      date_cols=(date)
       ;;
     *)
       log "ERROR: unsupported table: $table"
@@ -184,9 +183,6 @@ build_select_list() {
   for c in "${cols[@]}"; do
     exprs+=("    src.${c}")
   done
-  for c in "${date_cols[@]}"; do
-    exprs+=("    CAST(SUBSTR(CAST(src.${c} AS VARCHAR), 1, 6) AS INTEGER) AS ${c}${DATE_SUFFIX}")
-  done
 
   local i
   for i in "${!exprs[@]}"; do
@@ -203,10 +199,18 @@ render_sql() {
   local out_tmp=$2
   local rendered_sql=$3
   local spill_dir=$4
-  local columns_schema select_list template
+  local columns_schema select_list rule_01_filter rule_02_filter template
 
   columns_schema="$(build_columns_schema)"
   select_list="$(build_select_list)"
+  rule_01_filter='TRUE'
+  if [[ "$RULE_01_ENABLED" == "1" && "$table" == "encounter" ]]; then
+    rule_01_filter='src.start_date IS NULL OR src.end_date IS NULL OR src.start_date <= src.end_date'
+  fi
+  rule_02_filter='TRUE'
+  if [[ "$RULE_02_ENABLED" == "1" && "$table" == "patient" ]]; then
+    rule_02_filter='TRY_CAST(src.year_of_birth AS INTEGER) IS NOT NULL'
+  fi
   template="$(<"$SQL_FILE")"
 
   template="${template//__THREADS__/$THREADS}"
@@ -217,6 +221,8 @@ render_sql() {
   template="${template//__OUT_TMP__/$(sql_quote "$out_tmp")}"
   template="${template//__COLUMNS_SCHEMA__/$columns_schema}"
   template="${template//__SELECT_LIST__/$select_list}"
+  template="${template//__RULE_01_FILTER__/$rule_01_filter}"
+  template="${template//__RULE_02_FILTER__/$rule_02_filter}"
 
   printf '%s\n' "$template" > "$rendered_sql"
 }
@@ -229,6 +235,26 @@ run_table() {
   local rendered_sql="$TMPDIR/format_${table}_${STAMP}_$$.sql"
 
   set_table_metadata "$table"
+
+  if [[ "$RULE_05_ENABLED" == "0" ]]; then
+    case "$table" in
+      oncology_treatment|tumor|tumor_properties|chemo_lines|genomic)
+        local empty_columns=() column
+        for column in "${cols[@]}"; do
+          empty_columns+=("NULL::VARCHAR AS \"${column}\"")
+        done
+        local empty_select
+        empty_select="$(IFS=,; echo "${empty_columns[*]}")"
+        if ! "$DUCKDB_BIN" -unsigned -c "COPY (SELECT ${empty_select} WHERE false) TO '$(sql_quote "$out_tmp")' (FORMAT PARQUET, COMPRESSION ZSTD);" >>"$LOG_FILE" 2>&1; then
+          log "FAIL ${table}: could not write empty policy-excluded parquet"
+          return 1
+        fi
+        mv -f "$out_tmp" "$out" || return 1
+        log "DONE  ${table} -> ${out} (policy-excluded empty schema)"
+        return
+        ;;
+    esac
+  fi
 
   log "START ${table} -> ${out}"
   {
@@ -339,4 +365,3 @@ elapsed="$((end_epoch - start_epoch))"
 log "TriNetX CSV formatting completed successfully"
 log "Final output: $OUT_DIR"
 log "$(printf 'Total elapsed: %dh %dm %ds' "$((elapsed/3600))" "$(((elapsed%3600)/60))" "$((elapsed%60))")"
-

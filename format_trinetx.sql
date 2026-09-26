@@ -6,7 +6,7 @@
 --
 -- Optimization policy:
 -- - Use explicit CSV schemas supplied by the wrapper.
--- - Preserve raw date strings and existing *_yyyymm companion columns.
+-- - Preserve raw source date strings without creating derived date columns.
 -- - Do not create synthetic row_id columns during formatting.
 -- - Do not globally ORDER BY before writing Parquet; downstream stages perform
 --   their own grouping, deduplication, and patient-batch partitioning.
@@ -34,6 +34,10 @@ __COLUMNS_SCHEMA__
   SELECT
 __SELECT_LIST__
   FROM src
+  -- Rule 01: the formatter renders TRUE here when this rule is not applicable.
+  WHERE __RULE_01_FILTER__
+  -- Rule 02: exclude patients without a usable source year of birth.
+    AND __RULE_02_FILTER__
 ) TO '__OUT_TMP__' (FORMAT PARQUET, COMPRESSION ZSTD);
 
 SELECT count(*) AS rows_out

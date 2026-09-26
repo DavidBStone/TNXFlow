@@ -132,6 +132,14 @@ SET VARIABLE observation_person_chunk_size = 500000;
 -- the current DuckDB invocation.
 SET VARIABLE resume_source_table = '';
 SET VARIABLE resume_chunk_id = 0;
+SET VARIABLE rule_04_enabled = false;
+SET VARIABLE rule_06_enabled = false;
+SET VARIABLE rule_07_enabled = true;
+SET VARIABLE rule_08_enabled = true;
+SET VARIABLE rule_09_enabled = true;
+SET VARIABLE rule_10_enabled = false;
+SET VARIABLE rule_11_enabled = false;
+SET VARIABLE rule_12_enabled = true;
 
 -- Step 1: attach the deduplicated source database as a read-only database so
 -- the ETL can query source tables without mutating the upstream source layer.
@@ -167,14 +175,10 @@ CREATE SCHEMA IF NOT EXISTS meta;
 -- of the helper-macro and source-layer phase of the algorithm.
 SELECT 'Step 1: create helper macros and source layer' AS status_message;
 
--- Date helper: parse TriNetX date strings into SQL DATE values. The source
--- may contain either YYYYMM or YYYYMMDD, so this macro centralizes that logic
--- and prevents each domain query from re-implementing date parsing.
+-- Date helper: parse full TriNetX YYYYMMDD date strings into SQL DATE values.
 CREATE OR REPLACE MACRO tnx_date(x) AS (
   CASE
     WHEN x IS NULL THEN NULL
-    WHEN length(trim(CAST(x AS VARCHAR))) = 6
-      THEN CAST(STRPTIME(trim(CAST(x AS VARCHAR)) || '01', '%Y%m%d') AS DATE)
     WHEN length(trim(CAST(x AS VARCHAR))) = 8
       THEN CAST(STRPTIME(trim(CAST(x AS VARCHAR)), '%Y%m%d') AS DATE)
     ELSE NULL
@@ -217,6 +221,54 @@ CREATE OR REPLACE MACRO ynu_flag(x) AS (
     WHEN 'UNKNOWN' THEN 'U'
     ELSE NULL
   END
+);
+
+CREATE OR REPLACE MACRO clinical_source_allowed(derived_value, source_value) AS (
+  (getvariable('rule_07_enabled') OR ynu_flag(derived_value) IS DISTINCT FROM 'T')
+  AND (getvariable('rule_08_enabled') OR upper(trim(COALESCE(CAST(source_value AS VARCHAR), '')))
+       NOT IN ('NLP', 'EHR-NLP', 'HCO-NLP'))
+);
+
+CREATE OR REPLACE MACRO measurement_allowed(concept_id, numeric_value, result_concept_id, result_text, unit_id) AS (
+  (NOT getvariable('rule_04_enabled') OR COALESCE(concept_id, 0) <> 0)
+  AND (NOT getvariable('rule_10_enabled') OR numeric_value IS NULL OR COALESCE(unit_id, 0) <> 0)
+  AND (NOT getvariable('rule_11_enabled') OR numeric_value IS NOT NULL
+       OR NULLIF(trim(CAST(result_text AS VARCHAR)), '') IS NULL OR COALESCE(result_concept_id, 0) <> 0)
+  AND (getvariable('rule_12_enabled') OR numeric_value IS NOT NULL
+       OR COALESCE(result_concept_id, 0) <> 0 OR NULLIF(trim(CAST(result_text AS VARCHAR)), '') IS NOT NULL)
+);
+
+-- Provenance is computed during existing staging scans. Only the INTEGER is
+-- carried forward: no per-event vocabulary join, extra scan, or raw strings.
+-- Explicit derivation takes priority. TRINETX alone does not establish lineage.
+CREATE OR REPLACE MACRO tnx_provenance_type(source_value, derived_value) AS (
+  CASE
+    WHEN ynu_flag(derived_value) = 'T' THEN
+      CASE WHEN upper(trim(COALESCE(CAST(source_value AS VARCHAR), '')))
+                     IN ('EHR', 'HCO', 'EHR-NLP', 'HCO-NLP')
+        THEN 32882 ELSE 32880 END -- algorithm from EHR / algorithm, lineage unknown
+    WHEN upper(trim(COALESCE(CAST(source_value AS VARCHAR), ''))) IN ('EHR', 'HCO')
+      THEN 32817 -- EHR; do not infer orders, prescriptions, or administrations
+    WHEN upper(trim(COALESCE(CAST(source_value AS VARCHAR), '')))
+           IN ('EHR-NLP', 'HCO-NLP', 'NLP') THEN 32858
+    WHEN upper(trim(COALESCE(CAST(source_value AS VARCHAR), '')))
+           IN ('DEATH REGISTRY', 'REGISTRY', 'TUMOR REGISTRY', 'CANCER REGISTRY') THEN 32879
+    ELSE 0 -- preserve the event when provenance is not established
+  END::INTEGER
+);
+
+-- A derived end date alone does not make an encounter wholly synthetic.
+-- Source TRINETX plus explicit non-derived start/derived end flags retains
+-- encounter-record provenance; other derived records follow the generic rule.
+CREATE OR REPLACE MACRO tnx_visit_provenance_type(source_value, derived_value, start_derived, end_derived) AS (
+  CASE
+    WHEN upper(trim(COALESCE(CAST(source_value AS VARCHAR), ''))) IN ('EHR', 'HCO', 'TRINETX')
+         AND ynu_flag(derived_value) = 'T'
+         AND ynu_flag(start_derived) = 'F' AND ynu_flag(end_derived) = 'T'
+      THEN 32827
+    WHEN tnx_provenance_type(source_value, derived_value) = 32817 THEN 32827
+    ELSE tnx_provenance_type(source_value, derived_value)
+  END::INTEGER
 );
 
 -- Vocabulary helper: normalize TriNetX code-system labels into OMOP vocabulary_id
@@ -278,23 +330,27 @@ FROM read_parquet(getvariable('tnx_dir') || '/patient.parquet');
 -- the visit grain used throughout the rest of the ETL.
 CREATE OR REPLACE VIEW src.encounter AS
 SELECT *
-FROM srcdb.dedup.encounter_dedup;
+FROM srcdb.dedup.encounter_dedup
+WHERE clinical_source_allowed(derived_by_TriNetX, source_id);
 
 -- Step 3 source layer: expose the deduplicated diagnosis events after the
 -- encounter reassignment logic from the upstream deduplication process.
 CREATE OR REPLACE VIEW src.diagnosis AS
 SELECT *
-FROM srcdb.dedup.diagnosis_dedup;
+FROM srcdb.dedup.diagnosis_dedup
+WHERE clinical_source_allowed(derived_by_TriNetX, source_id);
 
 -- Step 3 source layer: expose the deduplicated procedure events.
 CREATE OR REPLACE VIEW src.procedure AS
 SELECT *
-FROM srcdb.dedup.procedure_dedup;
+FROM srcdb.dedup.procedure_dedup
+WHERE clinical_source_allowed(derived_by_TriNetX, source_id);
 
 -- Step 3 source layer: expose the deduplicated medication events.
 CREATE OR REPLACE VIEW src.medication_drug AS
 SELECT *
-FROM srcdb.dedup.medication_drug_dedup;
+FROM srcdb.dedup.medication_drug_dedup
+WHERE clinical_source_allowed(derived_by_TriNetX, source_id);
 
 -- Step 3 source layer: expose deduplicated ingredient-level medication events.
 -- Downstream partitioning keeps only unique_ids absent from medication_drug, so
@@ -302,47 +358,55 @@ FROM srcdb.dedup.medication_drug_dedup;
 -- missing medication events.
 CREATE OR REPLACE VIEW src.medication_ingredient AS
 SELECT *
-FROM srcdb.dedup.medication_ingredient_dedup;
+FROM srcdb.dedup.medication_ingredient_dedup
+WHERE clinical_source_allowed(derived_by_TriNetX, source_id);
 
 -- Step 3 source layer: expose the deduplicated laboratory result events.
 CREATE OR REPLACE VIEW src.lab_result AS
 SELECT *
-FROM srcdb.dedup.lab_result_dedup;
+FROM srcdb.dedup.lab_result_dedup
+WHERE clinical_source_allowed(derived_by_TriNetX, source_id);
 
 -- Step 3 source layer: expose the deduplicated vital-sign events.
 CREATE OR REPLACE VIEW src.vitals_signs AS
 SELECT *
-FROM srcdb.dedup.vitals_dedup;
+FROM srcdb.dedup.vitals_dedup
+WHERE clinical_source_allowed(derived_by_TriNetX, source_id);
 
 -- Step 3 source layer: materialize the oncology tumor parquet file into the
 -- build database so later joins do not repeatedly rescan the parquet source.
 CREATE OR REPLACE TABLE src.tumor AS
 SELECT *
-FROM read_parquet(getvariable('tnx_dir') || '/tumor.parquet');
+FROM read_parquet(getvariable('tnx_dir') || '/tumor.parquet')
+WHERE clinical_source_allowed(derived_by_TriNetX, source_id);
 
 -- Step 3 source layer: materialize tumor property rows that add staging and
 -- other cancer-specific modifiers not present in core event tables.
 CREATE OR REPLACE TABLE src.tumor_properties AS
 SELECT *
-FROM read_parquet(getvariable('tnx_dir') || '/tumor_properties.parquet');
+FROM read_parquet(getvariable('tnx_dir') || '/tumor_properties.parquet')
+WHERE clinical_source_allowed(derived_by_TriNetX, source_id);
 
 -- Step 3 source layer: materialize oncology treatment events that may later
 -- route into procedure, drug, or observation depending on vocabulary mapping.
 CREATE OR REPLACE TABLE src.oncology_treatment AS
 SELECT *
-FROM read_parquet(getvariable('tnx_dir') || '/oncology_treatment.parquet');
+FROM read_parquet(getvariable('tnx_dir') || '/oncology_treatment.parquet')
+WHERE clinical_source_allowed(derived_by_TriNetX, source_id);
 
 -- Step 3 source layer: materialize genomic findings for later routing to
 -- measurement or observation.
 CREATE OR REPLACE TABLE src.genomic AS
 SELECT *
-FROM read_parquet(getvariable('tnx_dir') || '/genomic.parquet');
+FROM read_parquet(getvariable('tnx_dir') || '/genomic.parquet')
+WHERE clinical_source_allowed(derived_by_TriNetX, source_id);
 
 -- Step 3 source layer: materialize chemotherapy line abstractions used to
 -- create treatment episodes in the oncology extension.
 CREATE OR REPLACE TABLE src.chemo_lines AS
 SELECT *
-FROM read_parquet(getvariable('tnx_dir') || '/chemo_lines.parquet');
+FROM read_parquet(getvariable('tnx_dir') || '/chemo_lines.parquet')
+WHERE clinical_source_allowed(derived_by_TriNetX, source_id);
 
 -- >>> PREP START
 
@@ -380,7 +444,8 @@ SELECT
   race,
   ethnicity,
   year_of_birth,
-  month_year_death
+  month_year_death,
+  tnx_provenance_type(death_date_source_id, FALSE) AS death_type_concept_id
 FROM src.patient;
 
 -- Step 5: assign one deterministic OMOP person_id to each unique patient_id.
@@ -413,7 +478,7 @@ SELECT
     WHEN 'FEMALE' THEN 8532
     ELSE 0
   END::INTEGER AS gender_concept_id,
-  COALESCE(TRY_CAST(pu.year_of_birth AS INTEGER), 1900) AS year_of_birth,
+  TRY_CAST(pu.year_of_birth AS INTEGER) AS year_of_birth,
   NULL::INTEGER AS month_of_birth,
   NULL::INTEGER AS day_of_birth,
   NULL::TIMESTAMP AS birth_datetime,
@@ -485,7 +550,9 @@ SELECT
   tnx_date(COALESCE(end_date, start_date)) AS visit_end_date,
   tnx_datetime(start_date) AS visit_start_datetime,
   tnx_datetime(end_date) AS visit_end_datetime,
-  type AS encounter_type_source_value
+  type AS encounter_type_source_value,
+  tnx_visit_provenance_type(source_id, derived_by_TriNetX,
+    start_date_derived_by_TriNetX, end_date_derived_by_TriNetX) AS visit_type_concept_id
 FROM src.encounter;
 
 -- Visit build: assign a deterministic visit_occurrence_id to every encounter row.
@@ -502,6 +569,7 @@ SELECT
   eu.visit_start_datetime,
   eu.visit_end_datetime,
   eu.encounter_type_source_value,
+  eu.visit_type_concept_id,
   ROW_NUMBER() OVER (
     ORDER BY
       pb.person_id,
@@ -527,7 +595,7 @@ SELECT
   em.visit_start_datetime AS visit_start_datetime,
   COALESCE(em.visit_end_date, em.visit_start_date) AS visit_end_date,
   em.visit_end_datetime AS visit_end_datetime,
-  32035::INTEGER AS visit_type_concept_id,
+  em.visit_type_concept_id AS visit_type_concept_id,
   NULL::BIGINT AS provider_id,
   NULL::BIGINT AS care_site_id,
   em.encounter_id::VARCHAR AS visit_source_value,
@@ -665,6 +733,7 @@ JOIN stage.patient_batch_map pbm
   ON mi.patient_id = pbm.patient_id
 ANTI JOIN partitiondb.medication_drug_unique_ids du
   ON mi.unique_id = du.unique_id
+WHERE getvariable('rule_09_enabled')
 ORDER BY pbm.batch_id, mi.patient_id;
 
 -- Step 5: partition tumor rows once onto NVMe-backed scratch.
@@ -759,6 +828,68 @@ FROM partitiondb.vitals_signs_partitioned
 WHERE map_vocab_id(code_system) IS NOT NULL
   AND code IS NOT NULL;
 
+-- Reusable unit lookup: match valid Standard UCUM codes directly and retain a
+-- small set of unambiguous notation aliases used across TriNetX exports.
+CREATE OR REPLACE TABLE map.measurement_unit_map AS
+WITH standard_units AS (
+  SELECT concept_code, concept_id
+  FROM vocab.concept
+  WHERE vocabulary_id = 'UCUM'
+    AND domain_id = 'Unit'
+    AND standard_concept = 'S'
+    AND invalid_reason IS NULL
+),
+aliases(source_unit_value, target_concept_code) AS (
+  VALUES
+    ('mL/min/{1.73_m2}', 'mL/min/(173.10*-2.m2)'),
+    ('U/L', '[U]/L'),
+    ('[lb_av]', '[lb_us]'),
+    ('{breaths}/min', '/min'),
+    ('{beats}/min', '/min'),
+    ('[pH]', 'pH'),
+    ('{INR}', '{ratio}'),
+    ('{Spec grav}', '{ratio}'),
+    ('{score}', '[score]'),
+    ('m[IU]/L', '10*-3.[iU]/L'),
+    ('m[IU]/mL', '10*-3.[iU]/mL'),
+    ('k[IU]/L', '10*3.[iU]/L'),
+    ('u[IU]/mL', '10*-6.[iU]/mL'),
+    ('[IU]/L', '[iU]/L'),
+    ('[IU]/mL', '[iU]/mL'),
+    ('/100{WBCs}', '/100.{WBC}'),
+    ('{Ehrlich''U}/dL', '[EU]/dL'),
+    ('{Ratio}', '{ratio}'),
+    ('{Index_val}', '{index}'),
+    ('{index_val}', '{index}'),
+    ('g/l', 'g/L'),
+    ('mL/m2', 'ml/m2'),
+    ('nmol/ml', 'nmol/mL'),
+    ('ug/(24.H)', 'ug/(24.h)'),
+    ('U/U', '{ratio}'),
+    ('{Log_copies}/mL', 'lg({copies})/mL'),
+    ('{log_copies}/mL', 'lg({copies})/mL'),
+    ('{Log_IU}/mL', 'lg([iU])/mL'),
+    ('ug/mL{FEU}', 'ug{FEU}/mL')
+),
+candidates AS (
+  SELECT concept_code AS source_unit_value, concept_id, 1 AS priority
+  FROM standard_units
+  UNION ALL
+  SELECT a.source_unit_value, u.concept_id, 2 AS priority
+  FROM aliases a
+  JOIN standard_units u
+    ON a.target_concept_code = u.concept_code
+),
+ranked AS (
+  SELECT *, ROW_NUMBER() OVER (
+    PARTITION BY source_unit_value ORDER BY priority, concept_id
+  ) AS rn
+  FROM candidates
+)
+SELECT source_unit_value, concept_id AS unit_concept_id
+FROM ranked
+WHERE rn = 1;
+
 CREATE OR REPLACE TABLE map.medication_codes AS
 SELECT DISTINCT map_vocab_id(code_system) AS vocabulary_id, code
 FROM partitiondb.medication_drug_partitioned
@@ -810,10 +941,8 @@ LEFT JOIN vocab.concept c
   ON c.vocabulary_id = dc.vocabulary_id
  AND c.concept_code = dc.code;
 
--- Diagnosis mapping support: choose one best standard target concept for each
--- diagnosis code across all OMOP domains using the approved relationship
--- priority order. This table is used both for supported routing and for
--- clearer route selection when a diagnosis maps somewhere unexpected.
+-- Diagnosis mapping support: retain every distinct "Maps to" target at the
+-- winning relationship tier; identity and replacement paths remain singular.
 CREATE OR REPLACE TABLE map.diagnosis_target_candidates AS
 WITH candidates AS (
   SELECT
@@ -850,19 +979,33 @@ WITH candidates AS (
    AND c2.standard_concept = 'S'
    AND c2.invalid_reason IS NULL
 ),
+deduplicated AS (
+  SELECT * EXCLUDE (target_rn)
+  FROM (
+    SELECT *, ROW_NUMBER() OVER (
+      PARTITION BY vocabulary_id, code, target_concept_id
+      ORDER BY relationship_priority, source_concept_id
+    ) AS target_rn
+    FROM candidates
+  )
+  WHERE target_rn = 1
+),
 ranked AS (
   SELECT *,
+    MIN(relationship_priority) OVER (PARTITION BY vocabulary_id, code) AS best_priority,
     ROW_NUMBER() OVER (PARTITION BY vocabulary_id, code ORDER BY relationship_priority, target_concept_id) AS rn
-  FROM candidates
+  FROM deduplicated
 )
 SELECT vocabulary_id, code, source_concept_id, target_concept_id, target_domain_id
 FROM ranked
-WHERE rn = 1;
+WHERE relationship_priority = best_priority
+  AND (relationship_priority = 3 OR rn = 1);
 
 -- Diagnosis mapping table: keep only the diagnosis targets that the current ETL
 -- can route directly into supported OMOP domains.
 CREATE OR REPLACE TABLE map.diagnosis_any_map AS
-SELECT *
+SELECT *,
+  ROW_NUMBER() OVER (PARTITION BY vocabulary_id, code ORDER BY target_concept_id) = 1 AS is_primary_target
 FROM map.diagnosis_target_candidates
 WHERE target_domain_id IN ('Condition', 'Observation', 'Procedure', 'Measurement');
 
@@ -882,10 +1025,8 @@ LEFT JOIN vocab.concept c
   ON c.vocabulary_id = pc.vocabulary_id
  AND c.concept_code = pc.code;
 
--- Procedure mapping support: choose one best standard target concept for each
--- procedure code across all OMOP domains. This lets the ETL route supported
--- domains directly while still leaving unsupported domains out of the routed
--- procedure map.
+-- Procedure mapping support: retain every distinct winning "Maps to" target;
+-- replacement and CPT4 fallback relationships remain alternative paths.
 CREATE OR REPLACE TABLE map.procedure_target_candidates AS
 WITH candidates AS (
   SELECT
@@ -924,26 +1065,38 @@ WITH candidates AS (
    AND c2.standard_concept = 'S'
    AND c2.invalid_reason IS NULL
 ),
+deduplicated AS (
+  SELECT * EXCLUDE (target_rn)
+  FROM (
+    SELECT *, ROW_NUMBER() OVER (
+      PARTITION BY vocabulary_id, code, target_concept_id
+      ORDER BY relationship_priority, source_concept_id
+    ) AS target_rn
+    FROM candidates
+  )
+  WHERE target_rn = 1
+),
 ranked AS (
   SELECT *,
+    MIN(relationship_priority) OVER (PARTITION BY vocabulary_id, code) AS best_priority,
     ROW_NUMBER() OVER (PARTITION BY vocabulary_id, code ORDER BY relationship_priority, target_concept_id) AS rn
-  FROM candidates
+  FROM deduplicated
 )
 SELECT vocabulary_id, code, source_concept_id, target_concept_id, target_domain_id
 FROM ranked
-WHERE rn = 1;
+WHERE relationship_priority = best_priority
+  AND (relationship_priority = 3 OR rn = 1);
 
 -- Procedure mapping table: keep only the procedure targets that the current ETL
--- can route directly into supported OMOP domains, including Device now that
--- device_exposure is an explicit target in the build.
+-- can route directly into supported OMOP domains.
 CREATE OR REPLACE TABLE map.procedure_any_map AS
-SELECT *
+SELECT *,
+  ROW_NUMBER() OVER (PARTITION BY vocabulary_id, code ORDER BY target_concept_id) = 1 AS is_primary_target
 FROM map.procedure_target_candidates
-WHERE target_domain_id IN ('Procedure', 'Measurement', 'Observation', 'Drug', 'Device');
+WHERE target_domain_id IN ('Condition', 'Procedure', 'Measurement', 'Observation', 'Drug', 'Device');
 
--- Laboratory mapping table: resolve laboratory codes to standard Measurement
--- concepts using the same deprecated/replacement mapping logic.
-CREATE OR REPLACE TABLE map.lab_measurement_map AS
+-- Resolve laboratory codes to their standard target domain.
+CREATE OR REPLACE TABLE map.lab_result_target_candidates AS
 WITH source_concepts AS (
   SELECT
     lc.vocabulary_id,
@@ -963,11 +1116,11 @@ candidates AS (
     code,
     source_concept_id,
     source_concept_id AS target_concept_id,
+    source_domain_id AS target_domain_id,
     'identity' AS relationship_id,
     1 AS relationship_priority
   FROM source_concepts
   WHERE source_standard_concept = 'S'
-    AND source_domain_id = 'Measurement'
     AND source_invalid_reason IS NULL
   UNION ALL
   SELECT
@@ -975,6 +1128,7 @@ candidates AS (
     sc.code,
     sc.source_concept_id,
     c2.concept_id AS target_concept_id,
+    c2.domain_id AS target_domain_id,
     cr.relationship_id,
     CASE cr.relationship_id
       WHEN 'Concept replaced by' THEN 2
@@ -989,17 +1143,63 @@ candidates AS (
   JOIN vocab.concept c2
     ON c2.concept_id = cr.concept_id_2
    AND c2.standard_concept = 'S'
-   AND c2.domain_id = 'Measurement'
    AND c2.invalid_reason IS NULL
 ),
-ranked AS (
-  SELECT *,
-    ROW_NUMBER() OVER (PARTITION BY vocabulary_id, code ORDER BY relationship_priority, target_concept_id) AS rn
-  FROM candidates
+deduplicated AS (
+  SELECT * EXCLUDE (target_rn)
+  FROM (
+    SELECT *, ROW_NUMBER() OVER (
+      PARTITION BY vocabulary_id, code, target_concept_id
+      ORDER BY relationship_priority, source_concept_id
+    ) AS target_rn
+    FROM candidates
+  )
+  WHERE target_rn = 1
 )
-SELECT vocabulary_id, code, source_concept_id, target_concept_id
+SELECT vocabulary_id, code, source_concept_id, target_concept_id, target_domain_id,
+  relationship_priority
+FROM deduplicated;
+
+CREATE OR REPLACE TABLE map.lab_result_map AS
+WITH ranked AS (
+  SELECT *,
+    MIN(relationship_priority) OVER (PARTITION BY vocabulary_id, code) AS best_priority,
+    ROW_NUMBER() OVER (PARTITION BY vocabulary_id, code ORDER BY relationship_priority, target_concept_id) AS rn
+  FROM map.lab_result_target_candidates
+  WHERE target_domain_id IN ('Measurement', 'Observation', 'Procedure')
+)
+SELECT vocabulary_id, code, source_concept_id, target_concept_id, target_domain_id,
+  rn = 1 AS is_primary_target
 FROM ranked
-WHERE rn = 1;
+WHERE relationship_priority = best_priority
+  AND (relationship_priority = 3 OR rn = 1);
+
+-- Use a source code's Maps to value target when it is unambiguous; retain 0
+-- for multiple distinct targets rather than choosing one by concept ID.
+CREATE OR REPLACE TABLE map.lab_result_value_map AS
+WITH candidates AS (
+  SELECT
+    m.vocabulary_id,
+    m.code,
+    CASE WHEN MIN(v.concept_id) = MAX(v.concept_id) THEN MIN(v.concept_id) ELSE 0 END AS value_concept_id
+  FROM map.lab_result_map m
+  JOIN vocab.concept_relationship cr
+    ON m.source_concept_id = cr.concept_id_1
+   AND cr.relationship_id = 'Maps to value'
+   AND cr.invalid_reason IS NULL
+  JOIN vocab.concept v
+    ON cr.concept_id_2 = v.concept_id
+   AND v.standard_concept = 'S'
+   AND v.invalid_reason IS NULL
+  GROUP BY m.vocabulary_id, m.code
+)
+SELECT
+  m.*,
+  c.value_concept_id
+FROM map.lab_result_map m
+LEFT JOIN candidates c
+  ON m.vocabulary_id = c.vocabulary_id
+ AND m.code = c.code;
 
 -- Vital-sign mapping table: resolve vital-sign codes to standard Measurement
 -- concepts using the same replacement and "Maps to" logic used for labs.
@@ -1052,17 +1252,74 @@ candidates AS (
    AND c2.domain_id = 'Measurement'
    AND c2.invalid_reason IS NULL
 ),
+deduplicated AS (
+  SELECT * EXCLUDE (target_rn)
+  FROM (
+    SELECT *, ROW_NUMBER() OVER (
+      PARTITION BY vocabulary_id, code, target_concept_id
+      ORDER BY relationship_priority, source_concept_id
+    ) AS target_rn
+    FROM candidates
+  )
+  WHERE target_rn = 1
+),
 ranked AS (
   SELECT *,
+    MIN(relationship_priority) OVER (PARTITION BY vocabulary_id, code) AS best_priority,
     ROW_NUMBER() OVER (PARTITION BY vocabulary_id, code ORDER BY relationship_priority, target_concept_id) AS rn
-  FROM candidates
+  FROM deduplicated
 )
-SELECT vocabulary_id, code, source_concept_id, target_concept_id
+SELECT vocabulary_id, code, source_concept_id, target_concept_id,
+  rn = 1 AS is_primary_target
 FROM ranked
-WHERE rn = 1;
+WHERE relationship_priority = best_priority
+  AND (relationship_priority = 3 OR rn = 1);
 
--- Medication mapping table: resolve medication codes to one best standard Drug
--- concept using identity, replacement, and "Maps to" relationships.
+CREATE OR REPLACE TABLE map.vitals_measurement_value_map AS
+WITH candidates AS (
+  SELECT
+    m.vocabulary_id,
+    m.code,
+    CASE WHEN MIN(v.concept_id) = MAX(v.concept_id) THEN MIN(v.concept_id) ELSE 0 END AS value_concept_id
+  FROM map.vitals_measurement_map m
+  JOIN vocab.concept_relationship cr
+    ON m.source_concept_id = cr.concept_id_1
+   AND cr.relationship_id = 'Maps to value'
+   AND cr.invalid_reason IS NULL
+  JOIN vocab.concept v
+    ON cr.concept_id_2 = v.concept_id
+   AND v.standard_concept = 'S'
+   AND v.invalid_reason IS NULL
+  GROUP BY m.vocabulary_id, m.code
+)
+SELECT
+  m.*,
+  c.value_concept_id
+FROM map.vitals_measurement_map m
+LEFT JOIN candidates c
+  ON m.vocabulary_id = c.vocabulary_id
+ AND m.code = c.code;
+
+-- Reviewed text-result mappings apply only to unambiguous categorical values.
+CREATE OR REPLACE TABLE map.categorical_result_map AS
+WITH names(source_value, concept_name) AS (
+  VALUES
+    ('positive', 'Positive'),
+    ('negative', 'Negative'),
+    ('unknown', 'Unknown')
+)
+SELECT n.source_value, c.concept_id AS value_concept_id
+FROM names n
+JOIN vocab.concept c
+  ON c.vocabulary_id = 'LOINC'
+ AND c.concept_name = n.concept_name
+ AND c.standard_concept = 'S'
+ AND c.domain_id = 'Meas Value'
+ AND c.invalid_reason IS NULL;
+
+-- Medication mapping table: retain every distinct winning "Maps to" Drug
+-- target, which preserves combination-drug mappings without changing source
+-- medication deduplication.
 CREATE OR REPLACE TABLE map.medication_drug_map AS
 WITH source_concepts AS (
   SELECT
@@ -1112,14 +1369,28 @@ candidates AS (
    AND c2.domain_id = 'Drug'
    AND c2.invalid_reason IS NULL
 ),
+deduplicated AS (
+  SELECT * EXCLUDE (target_rn)
+  FROM (
+    SELECT *, ROW_NUMBER() OVER (
+      PARTITION BY vocabulary_id, code, target_concept_id
+      ORDER BY relationship_priority, source_concept_id
+    ) AS target_rn
+    FROM candidates
+  )
+  WHERE target_rn = 1
+),
 ranked AS (
   SELECT *,
+    MIN(relationship_priority) OVER (PARTITION BY vocabulary_id, code) AS best_priority,
     ROW_NUMBER() OVER (PARTITION BY vocabulary_id, code ORDER BY relationship_priority, target_concept_id) AS rn
-  FROM candidates
+  FROM deduplicated
 )
-SELECT vocabulary_id, code, source_concept_id, target_concept_id
+SELECT vocabulary_id, code, source_concept_id, target_concept_id,
+  rn = 1 AS is_primary_target
 FROM ranked
-WHERE rn = 1;
+WHERE relationship_priority = best_priority
+  AND (relationship_priority = 3 OR rn = 1);
 
 -- Tumor mapping table: resolve tumor morphology and tumor-site codes to
 -- cancer diagnosis concepts, preferring morphology before site when both exist.
@@ -1234,14 +1505,28 @@ candidates AS (
    AND c2.domain_id = 'Measurement'
    AND c2.invalid_reason IS NULL
 ),
+deduplicated AS (
+  SELECT * EXCLUDE (target_rn)
+  FROM (
+    SELECT *, ROW_NUMBER() OVER (
+      PARTITION BY vocabulary_id, code, target_concept_id
+      ORDER BY relationship_priority, source_concept_id
+    ) AS target_rn
+    FROM candidates
+  )
+  WHERE target_rn = 1
+),
 ranked AS (
   SELECT *,
+    MIN(relationship_priority) OVER (PARTITION BY vocabulary_id, code) AS best_priority,
     ROW_NUMBER() OVER (PARTITION BY vocabulary_id, code ORDER BY relationship_priority, target_concept_id) AS rn
-  FROM candidates
+  FROM deduplicated
 )
-SELECT vocabulary_id, code, source_concept_id, target_concept_id
+SELECT vocabulary_id, code, source_concept_id, target_concept_id,
+  rn = 1 AS is_primary_target
 FROM ranked
-WHERE rn = 1;
+WHERE relationship_priority = best_priority
+  AND (relationship_priority = 3 OR rn = 1);
 
 -- Oncology treatment mapping support: resolve each distinct oncology treatment source
 -- code to its source concept row in the OMOP vocabulary.
@@ -1258,8 +1543,8 @@ LEFT JOIN vocab.concept c
   ON c.vocabulary_id = oc.vocabulary_id
  AND c.concept_code = oc.code;
 
--- Oncology treatment mapping support: choose one best standard target concept for each
--- oncology treatment code across all OMOP domains.
+-- Oncology treatment mapping support: retain every distinct winning "Maps to"
+-- target while keeping identity and replacement paths singular.
 CREATE OR REPLACE TABLE map.oncology_treatment_target_candidates AS
 WITH candidates AS (
   SELECT
@@ -1294,21 +1579,57 @@ WITH candidates AS (
    AND c2.standard_concept = 'S'
    AND c2.invalid_reason IS NULL
 ),
+deduplicated AS (
+  SELECT * EXCLUDE (target_rn)
+  FROM (
+    SELECT *, ROW_NUMBER() OVER (
+      PARTITION BY vocabulary_id, code, target_concept_id
+      ORDER BY relationship_priority, source_concept_id
+    ) AS target_rn
+    FROM candidates
+  )
+  WHERE target_rn = 1
+),
 ranked AS (
   SELECT *,
+    MIN(relationship_priority) OVER (PARTITION BY vocabulary_id, code) AS best_priority,
     ROW_NUMBER() OVER (PARTITION BY vocabulary_id, code ORDER BY relationship_priority, target_concept_id) AS rn
-  FROM candidates
+  FROM deduplicated
 )
 SELECT vocabulary_id, code, source_concept_id, target_concept_id, target_domain_id
 FROM ranked
-WHERE rn = 1;
+WHERE relationship_priority = best_priority
+  AND (relationship_priority = 3 OR rn = 1);
 
 -- Oncology treatment mapping table: keep only oncology treatment targets that the current
 -- ETL can route directly into supported OMOP domains.
 CREATE OR REPLACE TABLE map.oncology_treatment_any_map AS
-SELECT *
+SELECT *,
+  ROW_NUMBER() OVER (PARTITION BY vocabulary_id, code ORDER BY target_concept_id) = 1 AS is_primary_target
 FROM map.oncology_treatment_target_candidates
 WHERE target_domain_id IN ('Procedure', 'Drug', 'Observation');
+
+CREATE OR REPLACE TABLE meta.unsupported_target_domains AS
+WITH candidates AS (
+  SELECT 'diagnosis' AS source_table, vocabulary_id, code, target_domain_id
+  FROM map.diagnosis_target_candidates
+  WHERE target_domain_id NOT IN ('Condition', 'Observation', 'Procedure', 'Measurement')
+  UNION ALL
+  SELECT 'procedure', vocabulary_id, code, target_domain_id
+  FROM map.procedure_target_candidates
+  WHERE target_domain_id NOT IN ('Condition', 'Procedure', 'Measurement', 'Observation', 'Drug', 'Device')
+  UNION ALL
+  SELECT 'lab_result', vocabulary_id, code, target_domain_id
+  FROM map.lab_result_target_candidates
+  WHERE target_domain_id NOT IN ('Measurement', 'Observation', 'Procedure')
+  UNION ALL
+  SELECT 'oncology_treatment', vocabulary_id, code, target_domain_id
+  FROM map.oncology_treatment_target_candidates
+  WHERE target_domain_id NOT IN ('Procedure', 'Drug', 'Observation')
+)
+SELECT source_table, target_domain_id, COUNT(*)::BIGINT AS distinct_source_codes
+FROM (SELECT DISTINCT source_table, vocabulary_id, code, target_domain_id FROM candidates) AS distinct_candidates
+GROUP BY source_table, target_domain_id;
 
 
 
@@ -1410,6 +1731,7 @@ CREATE OR REPLACE TABLE stage.diagnosis_events_base AS
 SELECT
   ROW_NUMBER() OVER () AS event_row_id,
   dsrc.patient_id,
+  tnx_provenance_type(dsrc.source_id, dsrc.derived_by_TriNetX) AS provenance_type_concept_id,
   dsrc.encounter_id,
   map_vocab_id(dsrc.code_system) AS vocabulary_id,
   dsrc.code_system,
@@ -1428,6 +1750,7 @@ CREATE OR REPLACE TABLE stage.procedure_events_base AS
 SELECT
   ROW_NUMBER() OVER () AS event_row_id,
   psrc.patient_id,
+  tnx_provenance_type(psrc.source_id, psrc.derived_by_TriNetX) AS provenance_type_concept_id,
   psrc.encounter_id,
   CASE
     WHEN upper(trim(COALESCE(psrc.code_system, ''))) IN ('ICD-9-CM', 'ICD9CM', 'ICD9')
@@ -1446,6 +1769,7 @@ CREATE OR REPLACE TABLE stage.lab_result_events_base AS
 SELECT
   ROW_NUMBER() OVER () AS event_row_id,
   lsrc.patient_id,
+  tnx_provenance_type(lsrc.source_id, lsrc.derived_by_TriNetX) AS provenance_type_concept_id,
   lsrc.encounter_id,
   map_vocab_id(lsrc.code_system) AS vocabulary_id,
   lsrc.code_system,
@@ -1463,6 +1787,7 @@ CREATE OR REPLACE TABLE stage.vitals_events_base AS
 SELECT
   ROW_NUMBER() OVER () AS event_row_id,
   vsrc.patient_id,
+  tnx_provenance_type(vsrc.source_id, vsrc.derived_by_TriNetX) AS provenance_type_concept_id,
   vsrc.encounter_id,
   map_vocab_id(vsrc.code_system) AS vocabulary_id,
   vsrc.code_system,
@@ -1487,6 +1812,7 @@ FROM (
   SELECT
     'medication_drug'::VARCHAR AS source_table,
     msrc.patient_id,
+    tnx_provenance_type(msrc.source_id, msrc.derived_by_TriNetX) AS provenance_type_concept_id,
     msrc.encounter_id,
     msrc.unique_id,
     map_vocab_id(msrc.code_system) AS vocabulary_id,
@@ -1506,6 +1832,7 @@ FROM (
   SELECT
     'medication_ingredient'::VARCHAR AS source_table,
     misrc.patient_id,
+    tnx_provenance_type(misrc.source_id, misrc.derived_by_TriNetX) AS provenance_type_concept_id,
     misrc.encounter_id,
     misrc.unique_id,
     map_vocab_id(misrc.code_system) AS vocabulary_id,
@@ -1527,6 +1854,7 @@ CREATE OR REPLACE TABLE stage.tumor_base AS
 SELECT
   ROW_NUMBER() OVER () AS event_row_id,
   tsrc.patient_id,
+  tnx_provenance_type(tsrc.source_id, tsrc.derived_by_TriNetX) AS provenance_type_concept_id,
   tnx_date(tsrc.diagnosis_date) AS diagnosis_date,
   tnx_date(tsrc.observation_date) AS observation_date,
   map_vocab_id(tsrc.tumor_site_code_system) AS tumor_site_vocabulary_id,
@@ -1549,6 +1877,7 @@ CREATE OR REPLACE TABLE stage.tumor_properties_base AS
 SELECT
   ROW_NUMBER() OVER () AS event_row_id,
   tpsrc.patient_id,
+  tnx_provenance_type(tpsrc.source_id, tpsrc.derived_by_TriNetX) AS provenance_type_concept_id,
   tnx_date(tpsrc.diagnosis_date) AS diagnosis_date,
   tnx_date(tpsrc.observation_date) AS observation_date,
   map_vocab_id(tpsrc.tumor_site_code_system) AS tumor_site_vocabulary_id,
@@ -1568,6 +1897,7 @@ CREATE OR REPLACE TABLE stage.genomic_base AS
 SELECT
   ROW_NUMBER() OVER () AS event_row_id,
   gsrc.patient_id,
+  tnx_provenance_type(gsrc.source_id, gsrc.derived_by_TriNetX) AS provenance_type_concept_id,
   map_vocab_id(gsrc.code_system) AS vocabulary_id,
   gsrc.code_system,
   gsrc.code,
@@ -1581,6 +1911,7 @@ CREATE OR REPLACE TABLE stage.oncology_treatment_base AS
 SELECT
   ROW_NUMBER() OVER () AS event_row_id,
   osrc.patient_id,
+  tnx_provenance_type(osrc.source_id, osrc.derived_by_TriNetX) AS provenance_type_concept_id,
   tnx_date(osrc.diagnosis_date) AS diagnosis_date,
   tnx_date(osrc.oncology_treatment_start_date) AS event_date,
   tnx_datetime(osrc.oncology_treatment_start_date) AS event_datetime,
@@ -1906,7 +2237,9 @@ SELECT
   dl.visit_occurrence_id,
   CAST(getvariable('batch_id') AS BIGINT) AS batch_id,
   d.event_row_id,
+  d.provenance_type_concept_id,
   'diagnosis'::VARCHAR AS source_table,
+  COALESCE(m.is_primary_target, true) AS is_primary_target,
   COALESCE(m.target_domain_id, 'Condition')::VARCHAR AS route_domain_id,
   CASE WHEN m.target_domain_id IS NULL THEN 0 ELSE m.target_concept_id END::INTEGER AS route_concept_id,
   m.source_concept_id::INTEGER AS source_concept_id,
@@ -1938,7 +2271,7 @@ SELECT
   r.event_datetime AS condition_start_datetime,
   NULL::DATE AS condition_end_date,
   NULL::TIMESTAMP AS condition_end_datetime,
-  32020::INTEGER AS condition_type_concept_id,
+  r.provenance_type_concept_id AS condition_type_concept_id,
   NULL::INTEGER AS condition_status_concept_id,
   NULL::VARCHAR AS stop_reason,
   r.code AS condition_source_value,
@@ -1962,7 +2295,7 @@ SELECT
   r.route_concept_id AS observation_concept_id,
   r.event_date AS observation_date,
   r.event_datetime AS observation_datetime,
-  38000280::INTEGER AS observation_type_concept_id,
+  r.provenance_type_concept_id AS observation_type_concept_id,
   NULL::DOUBLE AS value_as_number,
   NULL::VARCHAR AS value_as_string,
   NULL::INTEGER AS value_as_concept_id,
@@ -1991,7 +2324,7 @@ SELECT
   r.event_datetime AS procedure_datetime,
   NULL::DATE AS procedure_end_date,
   NULL::TIMESTAMP AS procedure_end_datetime,
-  38000275::INTEGER AS procedure_type_concept_id,
+  r.provenance_type_concept_id AS procedure_type_concept_id,
   NULL::INTEGER AS modifier_concept_id,
   1::INTEGER AS quantity,
   r.code AS procedure_source_value,
@@ -2012,7 +2345,7 @@ SELECT
   r.route_concept_id AS measurement_concept_id,
   r.event_date AS measurement_date,
   r.event_datetime AS measurement_datetime,
-  44818701::INTEGER AS measurement_type_concept_id,
+  r.provenance_type_concept_id AS measurement_type_concept_id,
   NULL::INTEGER AS operator_concept_id,
   NULL::DOUBLE AS value_as_number,
   NULL::INTEGER AS value_as_concept_id,
@@ -2035,7 +2368,9 @@ SELECT
   pl.visit_occurrence_id,
   CAST(getvariable('batch_id') AS BIGINT) AS batch_id,
   p.event_row_id,
+  p.provenance_type_concept_id,
   'procedure'::VARCHAR AS source_table,
+  COALESCE(m.is_primary_target, true) AS is_primary_target,
   COALESCE(m.target_domain_id, 'Procedure')::VARCHAR AS route_domain_id,
   CASE WHEN m.target_domain_id IS NULL THEN 0 ELSE m.target_concept_id END::INTEGER AS route_concept_id,
   m.source_concept_id::INTEGER AS source_concept_id,
@@ -2063,7 +2398,7 @@ SELECT
   r.event_datetime AS procedure_datetime,
   NULL::DATE AS procedure_end_date,
   NULL::TIMESTAMP AS procedure_end_datetime,
-  38000275::INTEGER AS procedure_type_concept_id,
+  r.provenance_type_concept_id AS procedure_type_concept_id,
   NULL::INTEGER AS modifier_concept_id,
   1::INTEGER AS quantity,
   r.code AS procedure_source_value,
@@ -2084,7 +2419,7 @@ SELECT
   r.route_concept_id AS measurement_concept_id,
   r.event_date AS measurement_date,
   r.event_datetime AS measurement_datetime,
-  44818701::INTEGER AS measurement_type_concept_id,
+  r.provenance_type_concept_id AS measurement_type_concept_id,
   NULL::INTEGER AS operator_concept_id,
   NULL::DOUBLE AS value_as_number,
   NULL::INTEGER AS value_as_concept_id,
@@ -2111,7 +2446,7 @@ SELECT
   r.route_concept_id AS observation_concept_id,
   r.event_date AS observation_date,
   r.event_datetime AS observation_datetime,
-  38000280::INTEGER AS observation_type_concept_id,
+  r.provenance_type_concept_id AS observation_type_concept_id,
   NULL::DOUBLE AS value_as_number,
   NULL::VARCHAR AS value_as_string,
   NULL::INTEGER AS value_as_concept_id,
@@ -2140,7 +2475,7 @@ SELECT
   r.event_date AS drug_exposure_end_date,
   NULL::TIMESTAMP AS drug_exposure_end_datetime,
   NULL::DATE AS verbatim_end_date,
-  581373::INTEGER AS drug_type_concept_id,
+  r.provenance_type_concept_id AS drug_type_concept_id,
   NULL::VARCHAR AS stop_reason,
   NULL::INTEGER AS refills,
   NULL::DOUBLE AS quantity,
@@ -2172,7 +2507,7 @@ SELECT
   r.event_datetime AS device_exposure_start_datetime,
   r.event_date AS device_exposure_end_date,
   NULL::TIMESTAMP AS device_exposure_end_datetime,
-  32817::INTEGER AS device_type_concept_id,
+  r.provenance_type_concept_id AS device_type_concept_id,
   NULL::VARCHAR AS unique_device_id,
   1::INTEGER AS quantity,
   r.code AS device_source_value,
@@ -2180,23 +2515,32 @@ SELECT
 FROM stage.procedure_route r
 WHERE r.route_domain_id = 'Device';
 
--- Laboratory feeder: build the laboratory measurement rows. Per the
--- approved algorithm, measurement_id is intentionally not assigned here.
-CREATE OR REPLACE TABLE stage.measurement_lab_result AS
+-- Laboratory feeder: retain the mapped domain and values for domain-specific
+-- batch outputs.
+CREATE OR REPLACE TABLE stage.lab_result_routed AS
 SELECT
   ll.person_id,
   ll.visit_occurrence_id,
   CAST(getvariable('batch_id') AS BIGINT) AS batch_id,
   l.event_row_id,
   'lab_result'::VARCHAR AS source_table,
+  COALESCE(m.is_primary_target, true) AS is_primary_target,
+  COALESCE(m.target_domain_id, 'Measurement')::VARCHAR AS route_domain_id,
   COALESCE(m.target_concept_id, 0)::INTEGER AS measurement_concept_id,
   l.event_date AS measurement_date,
   l.event_datetime AS measurement_datetime,
-  44818702::INTEGER AS measurement_type_concept_id,
+  l.provenance_type_concept_id AS measurement_type_concept_id,
   NULL::INTEGER AS operator_concept_id,
   TRY_CAST(l.lab_result_num_val AS DOUBLE) AS value_as_number,
-  NULL::INTEGER AS value_as_concept_id,
-  NULL::INTEGER AS unit_concept_id,
+  CASE
+    WHEN NULLIF(trim(CAST(l.lab_result_text_val AS VARCHAR)), '') IS NOT NULL
+      THEN COALESCE(cv.value_concept_id, 0)
+    ELSE m.value_concept_id
+  END::INTEGER AS value_as_concept_id,
+  CASE
+    WHEN NULLIF(trim(CAST(l.units_of_measure AS VARCHAR)), '') IS NULL THEN NULL
+    ELSE COALESCE(u.unit_concept_id, 0)
+  END::INTEGER AS unit_concept_id,
   NULL::DOUBLE AS range_low,
   NULL::DOUBLE AS range_high,
   source_code_value(l.code_system, l.code)::VARCHAR AS measurement_source_value,
@@ -2207,9 +2551,13 @@ SELECT
 FROM stage.lab_result_events_base l
 JOIN stage.lab_link ll
   ON l.event_row_id = ll.event_row_id
-LEFT JOIN map.lab_measurement_map m
+LEFT JOIN map.lab_result_value_map m
   ON l.vocabulary_id = m.vocabulary_id
- AND l.code = m.code;
+ AND l.code = m.code
+LEFT JOIN map.measurement_unit_map u
+  ON trim(CAST(l.units_of_measure AS VARCHAR)) = u.source_unit_value
+LEFT JOIN map.categorical_result_map cv
+  ON lower(trim(CAST(l.lab_result_text_val AS VARCHAR))) = cv.source_value;
 
 -- Vital-sign feeder: build the vital-sign measurement rows. As with labs,
 -- these rows wait for one final measurement_id assignment after all feeders
@@ -2221,14 +2569,22 @@ SELECT
   CAST(getvariable('batch_id') AS BIGINT) AS batch_id,
   v.event_row_id,
   'vitals_signs'::VARCHAR AS source_table,
+  COALESCE(m.is_primary_target, true) AS is_primary_target,
   COALESCE(m.target_concept_id, 0)::INTEGER AS measurement_concept_id,
   v.event_date AS measurement_date,
   v.event_datetime AS measurement_datetime,
-  44818701::INTEGER AS measurement_type_concept_id,
+  v.provenance_type_concept_id AS measurement_type_concept_id,
   NULL::INTEGER AS operator_concept_id,
   TRY_CAST(v.value AS DOUBLE) AS value_as_number,
-  NULL::INTEGER AS value_as_concept_id,
-  NULL::INTEGER AS unit_concept_id,
+  CASE
+    WHEN NULLIF(trim(CAST(v.text_value AS VARCHAR)), '') IS NOT NULL
+      THEN COALESCE(cv.value_concept_id, 0)
+    ELSE m.value_concept_id
+  END::INTEGER AS value_as_concept_id,
+  CASE
+    WHEN NULLIF(trim(CAST(v.units_of_measure AS VARCHAR)), '') IS NULL THEN NULL
+    ELSE COALESCE(u.unit_concept_id, 0)
+  END::INTEGER AS unit_concept_id,
   NULL::DOUBLE AS range_low,
   NULL::DOUBLE AS range_high,
   source_code_value(v.code_system, v.code)::VARCHAR AS measurement_source_value,
@@ -2239,9 +2595,13 @@ SELECT
 FROM stage.vitals_events_base v
 JOIN stage.vitals_link vl
   ON v.event_row_id = vl.event_row_id
-LEFT JOIN map.vitals_measurement_map m
+LEFT JOIN map.vitals_measurement_value_map m
   ON v.vocabulary_id = m.vocabulary_id
- AND v.code = m.code;
+ AND v.code = m.code
+LEFT JOIN map.measurement_unit_map u
+  ON trim(CAST(v.units_of_measure AS VARCHAR)) = u.source_unit_value
+LEFT JOIN map.categorical_result_map cv
+  ON lower(trim(CAST(v.text_value AS VARCHAR))) = cv.source_value;
 
 -- Medication feeder: build the core drug-exposure rows from medication
 -- events and derive the OMOP end date using days_supply when it is present.
@@ -2252,6 +2612,7 @@ SELECT
   CAST(getvariable('batch_id') AS BIGINT) AS batch_id,
   m.event_row_id,
   m.source_table,
+  COALESCE(dm.is_primary_target, true) AS is_primary_target,
   COALESCE(dm.target_concept_id, 0)::INTEGER AS drug_concept_id,
   m.event_date AS drug_exposure_start_date,
   m.event_datetime AS drug_exposure_start_datetime,
@@ -2262,11 +2623,11 @@ SELECT
   END AS drug_exposure_end_date,
   NULL::TIMESTAMP AS drug_exposure_end_datetime,
   NULL::DATE AS verbatim_end_date,
-  581373::INTEGER AS drug_type_concept_id,
+  m.provenance_type_concept_id AS drug_type_concept_id,
   NULL::VARCHAR AS stop_reason,
   NULL::INTEGER AS refills,
   m.quantity_dispensed AS quantity,
-  m.days_supply AS days_supply,
+  CASE WHEN m.days_supply < 0 THEN NULL ELSE m.days_supply END AS days_supply,
   NULL::VARCHAR AS sig,
   NULL::INTEGER AS route_concept_id,
   NULL::VARCHAR AS lot_number,
@@ -2281,7 +2642,8 @@ JOIN stage.medication_link ml
   ON m.event_row_id = ml.event_row_id
 LEFT JOIN map.medication_drug_map dm
   ON m.vocabulary_id = dm.vocabulary_id
- AND m.code = dm.code;
+ AND m.code = dm.code
+WHERE NOT getvariable('rule_06_enabled') OR m.days_supply IS NULL OR m.days_supply >= 0;
 
 -- Oncology feeder: convert tumor diagnosis rows into additional
 -- condition rows so cancer diagnoses join the same final condition table as
@@ -2298,7 +2660,7 @@ SELECT
   NULL::TIMESTAMP AS condition_start_datetime,
   NULL::DATE AS condition_end_date,
   NULL::TIMESTAMP AS condition_end_datetime,
-  32020::INTEGER AS condition_type_concept_id,
+  t.provenance_type_concept_id AS condition_type_concept_id,
   NULL::INTEGER AS condition_status_concept_id,
   NULL::VARCHAR AS stop_reason,
   CASE
@@ -2333,7 +2695,7 @@ SELECT
   0::INTEGER AS measurement_concept_id,
   COALESCE(t.observation_date, t.diagnosis_date) AS measurement_date,
   NULL::TIMESTAMP AS measurement_datetime,
-  32534::INTEGER AS measurement_type_concept_id,
+  t.provenance_type_concept_id AS measurement_type_concept_id,
   NULL::INTEGER AS operator_concept_id,
   NULL::DOUBLE AS value_as_number,
   NULL::INTEGER AS value_as_concept_id,
@@ -2359,7 +2721,7 @@ SELECT
   0,
   COALESCE(t.observation_date, t.diagnosis_date),
   NULL::TIMESTAMP,
-  32534,
+  t.provenance_type_concept_id,
   NULL::INTEGER,
   NULL::DOUBLE,
   NULL::INTEGER,
@@ -2385,7 +2747,7 @@ SELECT
   0,
   COALESCE(t.observation_date, t.diagnosis_date),
   NULL::TIMESTAMP,
-  32534,
+  t.provenance_type_concept_id,
   NULL::INTEGER,
   NULL::DOUBLE,
   NULL::INTEGER,
@@ -2411,7 +2773,7 @@ SELECT
   0,
   COALESCE(t.observation_date, t.diagnosis_date),
   NULL::TIMESTAMP,
-  32534,
+  t.provenance_type_concept_id,
   NULL::INTEGER,
   NULL::DOUBLE,
   NULL::INTEGER,
@@ -2440,7 +2802,7 @@ SELECT
   0::INTEGER AS measurement_concept_id,
   COALESCE(tp.observation_date, tp.diagnosis_date) AS measurement_date,
   NULL::TIMESTAMP AS measurement_datetime,
-  32534::INTEGER AS measurement_type_concept_id,
+  tp.provenance_type_concept_id AS measurement_type_concept_id,
   NULL::INTEGER AS operator_concept_id,
   NULL::DOUBLE AS value_as_number,
   NULL::INTEGER AS value_as_concept_id,
@@ -2466,10 +2828,11 @@ SELECT
   CAST(getvariable('batch_id') AS BIGINT) AS batch_id,
   g.event_row_id,
   'genomic'::VARCHAR AS source_table,
+  gm.is_primary_target,
   COALESCE(gm.target_concept_id, 0)::INTEGER AS measurement_concept_id,
   g.event_date AS measurement_date,
   g.event_datetime AS measurement_datetime,
-  44818703::INTEGER AS measurement_type_concept_id,
+  g.provenance_type_concept_id AS measurement_type_concept_id,
   NULL::INTEGER AS operator_concept_id,
   NULL::DOUBLE AS value_as_number,
   NULL::INTEGER AS value_as_concept_id,
@@ -2498,7 +2861,9 @@ SELECT
   NULL::BIGINT AS visit_occurrence_id,
   CAST(getvariable('batch_id') AS BIGINT) AS batch_id,
   o.event_row_id,
+  o.provenance_type_concept_id,
   'oncology_treatment'::VARCHAR AS source_table,
+  COALESCE(m.is_primary_target, true) AS is_primary_target,
   COALESCE(m.target_domain_id, 'Observation')::VARCHAR AS route_domain_id,
   CASE WHEN m.target_domain_id IS NULL THEN 0 ELSE m.target_concept_id END::INTEGER AS route_concept_id,
   m.source_concept_id::INTEGER AS source_concept_id,
@@ -2526,7 +2891,7 @@ SELECT
   r.event_datetime AS procedure_datetime,
   NULL::DATE AS procedure_end_date,
   NULL::TIMESTAMP AS procedure_end_datetime,
-  38000275::INTEGER AS procedure_type_concept_id,
+  r.provenance_type_concept_id AS procedure_type_concept_id,
   NULL::INTEGER AS modifier_concept_id,
   1::INTEGER AS quantity,
   r.oncology_treatment_code AS procedure_source_value,
@@ -2549,7 +2914,7 @@ SELECT
   r.event_date AS drug_exposure_end_date,
   NULL::TIMESTAMP AS drug_exposure_end_datetime,
   NULL::DATE AS verbatim_end_date,
-  581373::INTEGER AS drug_type_concept_id,
+  r.provenance_type_concept_id AS drug_type_concept_id,
   NULL::VARCHAR AS stop_reason,
   NULL::INTEGER AS refills,
   NULL::DOUBLE AS quantity,
@@ -2578,7 +2943,7 @@ SELECT
   r.route_concept_id AS observation_concept_id,
   r.event_date AS observation_date,
   r.event_datetime AS observation_datetime,
-  38000280::INTEGER AS observation_type_concept_id,
+  r.provenance_type_concept_id AS observation_type_concept_id,
   NULL::DOUBLE AS value_as_number,
   r.oncology_treatment_code AS value_as_string,
   NULL::INTEGER AS value_as_concept_id,
@@ -2605,7 +2970,7 @@ SELECT
   0::INTEGER AS observation_concept_id,
   g.event_date AS observation_date,
   g.event_datetime AS observation_datetime,
-  38000281::INTEGER AS observation_type_concept_id,
+  g.provenance_type_concept_id AS observation_type_concept_id,
   NULL::DOUBLE AS value_as_number,
   source_code_value(g.code_system, g.code)::VARCHAR AS value_as_string,
   NULL::INTEGER AS value_as_concept_id,
@@ -2720,6 +3085,30 @@ COPY (
     reason_for_visit
   FROM stage.condition_core
   UNION ALL
+  -- Procedure source codes with a standard Condition target retain the
+  -- existing procedure event's visit linkage in condition_occurrence.
+  SELECT
+    person_id,
+    visit_occurrence_id,
+    batch_id,
+    event_row_id,
+    source_table,
+    route_concept_id AS condition_concept_id,
+    event_date AS condition_start_date,
+    event_datetime AS condition_start_datetime,
+    NULL::DATE AS condition_end_date,
+    NULL::TIMESTAMP AS condition_end_datetime,
+    provenance_type_concept_id AS condition_type_concept_id,
+    NULL::INTEGER AS condition_status_concept_id,
+    NULL::VARCHAR AS stop_reason,
+    code AS condition_source_value,
+    source_concept_id AS condition_source_concept_id,
+    NULL::VARCHAR AS principal_diagnosis_indicator,
+    NULL::VARCHAR AS admitting_diagnosis,
+    NULL::VARCHAR AS reason_for_visit
+  FROM stage.procedure_route
+  WHERE route_domain_id = 'Condition'
+  UNION ALL
   SELECT
     person_id,
     visit_occurrence_id,
@@ -2790,6 +3179,25 @@ COPY (
     batch_id,
     event_row_id,
     source_table,
+    measurement_concept_id,
+    measurement_date,
+    measurement_datetime,
+    NULL::DATE,
+    NULL::TIMESTAMP,
+    measurement_type_concept_id,
+    NULL::INTEGER,
+    1::INTEGER,
+    measurement_source_value,
+    measurement_source_concept_id
+  FROM stage.lab_result_routed
+  WHERE route_domain_id = 'Procedure'
+  UNION ALL
+  SELECT
+    person_id,
+    visit_occurrence_id,
+    batch_id,
+    event_row_id,
+    source_table,
     procedure_concept_id,
     procedure_date,
     procedure_datetime,
@@ -2830,7 +3238,8 @@ COPY (
     unit_source_value,
     unit_source_concept_id,
     value_source_value
-  FROM stage.measurement_lab_result
+  FROM stage.lab_result_routed
+  WHERE route_domain_id = 'Measurement'
 ) TO (
   getvariable('batch_output_dir')
   || '/measurement/lab_result/batch_'
@@ -3304,6 +3713,36 @@ COPY (
 COPY (
   SELECT
     person_id,
+    visit_occurrence_id,
+    batch_id,
+    event_row_id,
+    source_table,
+    measurement_concept_id AS observation_concept_id,
+    measurement_date AS observation_date,
+    measurement_datetime AS observation_datetime,
+    measurement_type_concept_id AS observation_type_concept_id,
+    value_as_number,
+    value_source_value AS value_as_string,
+    value_as_concept_id,
+    NULL::INTEGER AS qualifier_concept_id,
+    unit_concept_id,
+    measurement_source_value AS observation_source_value,
+    measurement_source_concept_id AS observation_source_concept_id,
+    unit_source_value,
+    NULL::VARCHAR AS qualifier_source_value,
+    value_source_value
+  FROM stage.lab_result_routed
+  WHERE route_domain_id = 'Observation'
+) TO (
+  getvariable('batch_output_dir')
+  || '/observation/lab_result/batch_'
+  || printf('%06d', CAST(getvariable('batch_id') AS BIGINT))
+  || '.parquet'
+) (FORMAT PARQUET, COMPRESSION ZSTD);
+
+COPY (
+  SELECT
+    person_id,
     batch_id,
     event_row_id,
     source_table,
@@ -3343,44 +3782,45 @@ UNION ALL SELECT CAST(getvariable('batch_id') AS BIGINT), 'genomic', COUNT(*) FR
 UNION ALL SELECT CAST(getvariable('batch_id') AS BIGINT), 'oncology_treatment', COUNT(*) FROM stage.oncology_treatment_base
 UNION ALL SELECT CAST(getvariable('batch_id') AS BIGINT), 'chemo_lines', COUNT(*) FROM stage.chemo_lines_base;
 
--- Batch summary input: record how many source events from each source table
--- landed in some supported OMOP target or oncology extension path during this
--- batch. Route tables are already one row per emitted source event.
+-- Batch summary input: count one primary routed target per source event so map
+-- fan-out does not inflate source-event coverage percentages. Final-domain
+-- policy filters can reduce actual CDM row counts after this routing summary.
 INSERT INTO meta.batch_emitted_row_counts
-SELECT CAST(getvariable('batch_id') AS BIGINT), 'diagnosis', COUNT(*)::BIGINT FROM stage.diagnosis_route
-UNION ALL SELECT CAST(getvariable('batch_id') AS BIGINT), 'procedure', COUNT(*) FROM stage.procedure_route
-UNION ALL SELECT CAST(getvariable('batch_id') AS BIGINT), 'lab_result', COUNT(*) FROM stage.measurement_lab_result
-UNION ALL SELECT CAST(getvariable('batch_id') AS BIGINT), 'vitals_signs', COUNT(*) FROM stage.measurement_vitals_signs
+SELECT CAST(getvariable('batch_id') AS BIGINT), 'diagnosis', COUNT(*)::BIGINT FROM stage.diagnosis_route WHERE is_primary_target
+UNION ALL SELECT CAST(getvariable('batch_id') AS BIGINT), 'procedure', COUNT(*) FROM stage.procedure_route WHERE is_primary_target
+UNION ALL SELECT CAST(getvariable('batch_id') AS BIGINT), 'lab_result', COUNT(*) FROM stage.lab_result_routed WHERE is_primary_target
+UNION ALL SELECT CAST(getvariable('batch_id') AS BIGINT), 'vitals_signs', COUNT(*) FROM stage.measurement_vitals_signs WHERE is_primary_target
 UNION ALL
 SELECT CAST(getvariable('batch_id') AS BIGINT), source_table, COUNT(*)
 FROM stage.drug_core
+WHERE is_primary_target
 GROUP BY source_table
 UNION ALL SELECT CAST(getvariable('batch_id') AS BIGINT), 'tumor', COUNT(*) FROM stage.episode_candidates_batch WHERE source_table = 'tumor'
 UNION ALL SELECT CAST(getvariable('batch_id') AS BIGINT), 'tumor_properties', COUNT(*) FROM stage.tumor_properties_measurements
 UNION ALL SELECT CAST(getvariable('batch_id') AS BIGINT), 'genomic', (
-  (SELECT COUNT(*)::BIGINT FROM stage.genomic_measurements)
+  (SELECT COUNT(*)::BIGINT FROM stage.genomic_measurements WHERE is_primary_target)
   + (SELECT COUNT(*)::BIGINT FROM stage.observation_from_genomic)
 )
-UNION ALL SELECT CAST(getvariable('batch_id') AS BIGINT), 'oncology_treatment', COUNT(*) FROM stage.oncology_treatment_route
+UNION ALL SELECT CAST(getvariable('batch_id') AS BIGINT), 'oncology_treatment', COUNT(*) FROM stage.oncology_treatment_route WHERE is_primary_target
 UNION ALL SELECT CAST(getvariable('batch_id') AS BIGINT), 'chemo_lines', COUNT(*) FROM stage.episode_candidates_batch WHERE source_table = 'chemo_lines';
 
 -- Batch summary input: record how many emitted source events carried a
 -- nonzero standard concept in their target CDM row. Structural rows that do
 -- not depend on source-code mapping are counted as standard once emitted.
 INSERT INTO meta.batch_standard_mapped_row_counts
-SELECT CAST(getvariable('batch_id') AS BIGINT), 'diagnosis', COUNT(*)::BIGINT FROM stage.diagnosis_route WHERE route_concept_id <> 0
-UNION ALL SELECT CAST(getvariable('batch_id') AS BIGINT), 'procedure', COUNT(*) FROM stage.procedure_route WHERE route_concept_id <> 0
-UNION ALL SELECT CAST(getvariable('batch_id') AS BIGINT), 'lab_result', COUNT(*) FROM stage.measurement_lab_result WHERE measurement_concept_id <> 0
-UNION ALL SELECT CAST(getvariable('batch_id') AS BIGINT), 'vitals_signs', COUNT(*) FROM stage.measurement_vitals_signs WHERE measurement_concept_id <> 0
+SELECT CAST(getvariable('batch_id') AS BIGINT), 'diagnosis', COUNT(*)::BIGINT FROM stage.diagnosis_route WHERE is_primary_target AND route_concept_id <> 0
+UNION ALL SELECT CAST(getvariable('batch_id') AS BIGINT), 'procedure', COUNT(*) FROM stage.procedure_route WHERE is_primary_target AND route_concept_id <> 0
+UNION ALL SELECT CAST(getvariable('batch_id') AS BIGINT), 'lab_result', COUNT(*) FROM stage.lab_result_routed WHERE is_primary_target AND measurement_concept_id <> 0
+UNION ALL SELECT CAST(getvariable('batch_id') AS BIGINT), 'vitals_signs', COUNT(*) FROM stage.measurement_vitals_signs WHERE is_primary_target AND measurement_concept_id <> 0
 UNION ALL
 SELECT CAST(getvariable('batch_id') AS BIGINT), source_table, COUNT(*)
 FROM stage.drug_core
-WHERE drug_concept_id <> 0
+WHERE is_primary_target AND drug_concept_id <> 0
 GROUP BY source_table
 UNION ALL SELECT CAST(getvariable('batch_id') AS BIGINT), 'tumor', COUNT(*) FROM stage.tumor_condition WHERE condition_concept_id <> 0
 UNION ALL SELECT CAST(getvariable('batch_id') AS BIGINT), 'tumor_properties', COUNT(*) FROM stage.tumor_properties_measurements WHERE measurement_concept_id <> 0
-UNION ALL SELECT CAST(getvariable('batch_id') AS BIGINT), 'genomic', COUNT(*) FROM stage.genomic_measurements WHERE measurement_concept_id <> 0
-UNION ALL SELECT CAST(getvariable('batch_id') AS BIGINT), 'oncology_treatment', COUNT(*) FROM stage.oncology_treatment_route WHERE route_concept_id <> 0
+UNION ALL SELECT CAST(getvariable('batch_id') AS BIGINT), 'genomic', COUNT(*) FROM stage.genomic_measurements WHERE is_primary_target AND measurement_concept_id <> 0
+UNION ALL SELECT CAST(getvariable('batch_id') AS BIGINT), 'oncology_treatment', COUNT(*) FROM stage.oncology_treatment_route WHERE is_primary_target AND route_concept_id <> 0
 UNION ALL SELECT CAST(getvariable('batch_id') AS BIGINT), 'chemo_lines', COUNT(*) FROM stage.episode_candidates_batch WHERE source_table = 'chemo_lines';
 
 
@@ -3464,7 +3904,8 @@ DROP VIEW IF EXISTS stage.condition_all;
 
 CREATE OR REPLACE VIEW stage.condition_all AS
 SELECT *
-FROM read_parquet(getvariable('batch_output_dir') || '/condition/*.parquet', union_by_name = true);
+FROM read_parquet(getvariable('batch_output_dir') || '/condition/*.parquet', union_by_name = true)
+WHERE NOT getvariable('rule_04_enabled') OR COALESCE(condition_concept_id, 0) <> 0;
 
 CREATE OR REPLACE TABLE meta.resume_condition_chunk_plan AS
 WITH chunk_counts AS (
@@ -3541,7 +3982,8 @@ SELECT
           COALESCE(c.condition_start_datetime, TIMESTAMP '1900-01-01 00:00:00'),
           c.source_table,
           c.batch_id,
-          c.event_row_id
+          c.event_row_id,
+          c.condition_concept_id
       ) AS condition_occurrence_id,
   c.*
 FROM stage.condition_all c
@@ -3665,7 +4107,8 @@ DROP VIEW IF EXISTS stage.procedure_all;
 
 CREATE OR REPLACE VIEW stage.procedure_all AS
 SELECT *
-FROM read_parquet(getvariable('batch_output_dir') || '/procedure/*.parquet', union_by_name = true);
+FROM read_parquet(getvariable('batch_output_dir') || '/procedure/*.parquet', union_by_name = true)
+WHERE NOT getvariable('rule_04_enabled') OR COALESCE(procedure_concept_id, 0) <> 0;
 
 CREATE OR REPLACE TABLE meta.resume_procedure_chunk_plan AS
 WITH chunk_counts AS (
@@ -3742,7 +4185,8 @@ SELECT
           COALESCE(p.procedure_datetime, TIMESTAMP '1900-01-01 00:00:00'),
           p.source_table,
           p.batch_id,
-          p.event_row_id
+          p.event_row_id,
+          p.procedure_concept_id
       ) AS procedure_occurrence_id,
   p.*
 FROM stage.procedure_all p
@@ -3868,7 +4312,9 @@ DROP VIEW IF EXISTS stage.measurement_all;
 
 CREATE OR REPLACE VIEW stage.measurement_all AS
 SELECT *
-FROM read_parquet(getvariable('batch_output_dir') || '/measurement/*/*.parquet', union_by_name = true);
+FROM read_parquet(getvariable('batch_output_dir') || '/measurement/*/*.parquet', union_by_name = true)
+WHERE measurement_allowed(measurement_concept_id, value_as_number, value_as_concept_id,
+                          value_source_value, unit_concept_id);
 
 CREATE OR REPLACE TABLE meta.resume_measurement_bridge_sources AS
 SELECT *
@@ -4005,7 +4451,8 @@ SELECT
           COALESCE(m.measurement_datetime, TIMESTAMP '1900-01-01 00:00:00'),
           m.batch_id,
           m.event_row_id,
-          m.measurement_source_value
+          m.measurement_source_value,
+          m.measurement_concept_id
       ) AS measurement_id,
   m.*
 FROM read_parquet(
@@ -4161,7 +4608,8 @@ DROP VIEW IF EXISTS stage.drug_all;
 
 CREATE OR REPLACE VIEW stage.drug_all AS
 SELECT *
-FROM read_parquet(getvariable('batch_output_dir') || '/drug/*/*.parquet', union_by_name = true);
+FROM read_parquet(getvariable('batch_output_dir') || '/drug/*/*.parquet', union_by_name = true)
+WHERE NOT getvariable('rule_04_enabled') OR COALESCE(drug_concept_id, 0) <> 0;
 
 CREATE OR REPLACE TABLE meta.resume_drug_bridge_sources AS
 SELECT *
@@ -4295,7 +4743,8 @@ SELECT
           COALESCE(d.drug_exposure_start_datetime, TIMESTAMP '1900-01-01 00:00:00'),
           d.batch_id,
           d.event_row_id,
-          d.drug_source_value
+          d.drug_source_value,
+          d.drug_concept_id
       ) AS drug_exposure_id,
   d.*
 FROM read_parquet(
@@ -4450,7 +4899,8 @@ DROP VIEW IF EXISTS stage.device_all;
 
 CREATE OR REPLACE VIEW stage.device_all AS
 SELECT *
-FROM read_parquet(getvariable('batch_output_dir') || '/device/*.parquet', union_by_name = true);
+FROM read_parquet(getvariable('batch_output_dir') || '/device/*.parquet', union_by_name = true)
+WHERE NOT getvariable('rule_04_enabled') OR COALESCE(device_concept_id, 0) <> 0;
 
 CREATE OR REPLACE TABLE cdm.device_exposure AS
 SELECT
@@ -4461,7 +4911,8 @@ SELECT
       COALESCE(device_exposure_start_datetime, TIMESTAMP '1900-01-01 00:00:00'),
       batch_id,
       event_row_id,
-      device_source_value
+      device_source_value,
+      device_concept_id
   )::BIGINT AS device_exposure_id,
   person_id::BIGINT AS person_id,
   device_concept_id::INTEGER AS device_concept_id,
@@ -4494,7 +4945,8 @@ DROP VIEW IF EXISTS stage.observation_all;
 
 CREATE OR REPLACE VIEW stage.observation_all AS
 SELECT *
-FROM read_parquet(getvariable('batch_output_dir') || '/observation/*/*.parquet', union_by_name = true);
+FROM read_parquet(getvariable('batch_output_dir') || '/observation/*/*.parquet', union_by_name = true)
+WHERE NOT getvariable('rule_04_enabled') OR COALESCE(observation_concept_id, 0) <> 0;
 
 CREATE OR REPLACE TABLE meta.resume_observation_bridge_sources AS
 SELECT *
@@ -4507,7 +4959,8 @@ WITH source_priority AS (
       ('diagnosis', 1),
       ('procedure', 2),
       ('oncology_treatment', 3),
-      ('genomic', 4)
+      ('genomic', 4),
+      ('lab_result', 5)
   ) AS t(source_table, source_priority)
 ),
 chunk_counts AS (
@@ -4626,7 +5079,8 @@ SELECT
           COALESCE(o.observation_datetime, TIMESTAMP '1900-01-01 00:00:00'),
           o.batch_id,
           o.event_row_id,
-          o.observation_source_value
+          o.observation_source_value,
+          o.observation_concept_id
       ) AS observation_id,
   o.*
 FROM read_parquet(
@@ -4777,7 +5231,7 @@ SELECT
   pb.person_id::BIGINT AS person_id,
   month_end_date(p.month_year_death) AS death_date,
   NULL::TIMESTAMP AS death_datetime,
-  32510::INTEGER AS death_type_concept_id,
+  p.death_type_concept_id AS death_type_concept_id,
   NULL::INTEGER AS cause_concept_id,
   NULL::VARCHAR AS cause_source_value,
   NULL::INTEGER AS cause_source_concept_id

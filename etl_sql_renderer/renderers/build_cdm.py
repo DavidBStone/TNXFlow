@@ -66,6 +66,7 @@ PHASES = (
 
 @dataclass(frozen=True)
 class Settings:
+    cdm_policies: dict[str, bool]
     phase: str
     threads: int
     memory_limit: str
@@ -174,6 +175,15 @@ def render_sql(template: str, settings: Settings) -> str:
         "observation_person_chunk_size": str(settings.observation_chunk_size),
         "resume_source_table": sql_quote(settings.source_table),
         "resume_chunk_id": str(settings.chunk_id),
+        **{f"rule_{number:02d}_enabled": str(settings.cdm_policies[policy_id]).lower()
+           for number, policy_id in ((4, "reject_unmapped_or_unsupported_events"),
+                                     (6, "reject_negative_days_supply_records"),
+                                     (7, "include_trinetx_derived_clinical_events"),
+                                     (8, "include_nlp_clinical_events"),
+                                     (9, "include_ingredient_only_medications"),
+                                     (10, "reject_numeric_measurements_without_units"),
+                                     (11, "reject_unmapped_categorical_results"),
+                                     (12, "include_resultless_measurements"))},
     }
     for name, value in runtime_variables.items():
         quoted = name not in {
@@ -186,6 +196,7 @@ def render_sql(template: str, settings: Settings) -> str:
             "drug_person_chunk_size",
             "observation_person_chunk_size",
             "resume_chunk_id",
+            *{f"rule_{number:02d}_enabled" for number in (4, 6, 7, 8, 9, 10, 11, 12)},
         }
         rendered_value = f"'{value}'" if quoted else value
         text = replace_regex_once(

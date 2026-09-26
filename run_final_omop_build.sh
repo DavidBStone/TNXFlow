@@ -32,6 +32,7 @@ TEMP_DIR="$TEMP_BASE/final_omop_${STAMP}_$$"
 
 NUMACTL="${NUMACTL:?Set NUMACTL through Nextflow}"
 RUN_ID="${RUN_ID:-final_omop_${STAMP}_$$}"
+CDM_POLICIES_JSON="${CDM_POLICIES_JSON:?Set CDM_POLICIES_JSON through Nextflow}"
 LOG_FILE="$LOG_DIR/final_omop_build_${STAMP}.log"
 
 ###############################################################################
@@ -129,6 +130,7 @@ fi
 PYTHONPATH="$RENDERER_ROOT${PYTHONPATH:+:$PYTHONPATH}" \
   "$PYTHON_BIN" -m etl_sql_renderer final-omop-build \
   --template "$SQL_FILE" \
+  --cdm-policies-json "$CDM_POLICIES_JSON" \
   --output "$RENDERED_SQL" \
   --source-db "$SRC_DB" \
   --raw-dir "$RAW_DIR" \

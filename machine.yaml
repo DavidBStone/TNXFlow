@@ -1,6 +1,6 @@
-# TriNetX ETL machine settings — version 1; pipeline integration is pending.
-# The preflight Bash script will invoke resource detection when a value is auto,
-# validate the resolved allocations, and save them before launching Nextflow.
+# TriNetX ETL machine settings — version 1.
+# Preflight detects auto resources, validates allocations, and saves the
+# resolved settings before launching Nextflow.
 # No shared/dedicated modes. CPU and memory percentages are directly editable.
 # Scratch/output/source paths belong in paths.yaml.
 #
@@ -8,9 +8,9 @@
 # Resource values accept "auto" or an explicit value of the documented type.
 # Memory/size strings require units: "64GB", "64GiB", "512MB", etc.
 # Explicit allocations replace auto calculations; percentages are NOT reapplied
-# to explicit values. Reject allocations exceeding their enclosing budgets.
-# etl_config.machine validates and resolves this interface. Wrapper integration
-# follows separately; these are not existing wrapper variable names.
+# to explicit values. By default, allocations must fit detected capacity.
+# Set allow_overcommit only when intentionally preserving larger per-worker limits.
+# etl_config.machine validates and resolves this interface for the wrappers.
 
 config_version: 1
 
@@ -42,6 +42,7 @@ resources:
   memory: "auto"
   memory_percent: 80
   respect_available_memory: true
+  allow_overcommit: false          # true permits explicit memory/temp limits above capacity
 
   # Aggregate managed-memory allowance across simultaneous DuckDB workers.
   # 80% of the ETL budget means at most 64% of effective machine memory with
@@ -64,7 +65,8 @@ numa_mode: "auto"                 # auto | off | interleave
 # auto threads = min(floor(CPU budget / selected workers), max_threads),
 # minimum one. Explicit thread counts override max_threads.
 # auto memory = DuckDB pool / selected workers (rounded down).
-# Explicit heterogeneous phase allocations must fit their SUM within budgets.
+# Explicit heterogeneous phase allocations must fit their SUM unless
+# allow_overcommit is true for memory.
 # For mixed explicit/auto allocations, divide the remaining budget among the
 # auto workers. Explicit worker counts must also fit the phase/work-unit ceiling.
 # Unknown runtime chunk counts are handled by scheduling only existing chunks;
@@ -156,12 +158,14 @@ stages:
     threads: "auto"
     max_threads: 48
     memory: "auto"
+    max_temp_size: "32GB"          # increase for large ETL runs
 
   omop_dqd:
     workers: 1                    # Currently limited to one DQD worker
     threads: "auto"               # DuckDB SQL threads per worker
     max_threads: 48
     memory: "auto"                # DuckDB allowance per worker
+    max_temp_size: "32GB"          # increase for large DQD runs
     keep_temp: false
 
 # Implementation requirements:
@@ -173,6 +177,8 @@ stages:
 # - Record detection failures with the resolved settings; never assume an
 #   unrestricted host when detection fails.
 # - Account for explicit threads/memory when selecting auto worker counts.
+# - If allow_overcommit is true, explicit per-worker memory and temp allowances
+#   may exceed detected capacity; CPU allocation remains bounded.
 # - Print resolved totals, per-phase workers/threads/memory, spill, and NUMA mode.
-# - Keep ETL stages sequential and fail on invalid aggregate allocations.
+# - Keep ETL stages sequential and enforce aggregate CPU allocations.
 # - Available memory can change after preflight; startup checks are not guarantees.

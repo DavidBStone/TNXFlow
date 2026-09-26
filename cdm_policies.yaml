@@ -1,0 +1,79 @@
+# TriNetX-to-OMOP CDM v5.4 transformation policies.
+# Set enabled to true or false to select the corresponding option below.
+# Some alternatives can leave missing or reversed dates and cause DQD failures.
+# Run and review DQD after policy changes.
+
+config_version: 1
+
+policies:
+  rule_01:
+    id: reject_reversed_encounter_dates
+    enabled: true
+    when_true: "Exclude encounters whose start date is after their end date."
+    when_false: "Retain encounters with reversed start and end dates as-is."
+
+  rule_02:
+    id: reject_persons_without_birth_year
+    enabled: true
+    when_true: "Exclude persons without a usable source birth year and their dependent records."
+    when_false: "Retain those persons and their dependent records, leaving the missing birth year as-is."
+
+  rule_03:
+    id: reject_invalid_observation_periods
+    enabled: true
+    when_true: "Exclude persons whose inferred observation-period dates are missing or reversed, along with their dependent records."
+    when_false: "Retain those persons and records, leaving missing or reversed observation-period dates as-is."
+
+  rule_04:
+    id: reject_unmapped_or_unsupported_events
+    enabled: false
+    when_false: "Retain eligible events with permitted concept 0 fallbacks and source values; report unsupported valid target domains for ETL review."
+    when_true: "Exclude events without a standard mapping or supported target domain."
+
+  rule_05:
+    id: include_oncology_and_genomics
+    enabled: true
+    when_true: "Include specialized tumor, tumor-property, oncology-treatment, genomic, and chemotherapy-line source facts."
+    when_false: "Exclude facts contributed by those specialized source feeds, including their episode links."
+
+  rule_06:
+    id: reject_negative_days_supply_records
+    enabled: false
+    when_false: "Retain the drug exposure, clear negative days_supply to NULL, and use the existing end-date fallback."
+    when_true: "Exclude drug exposures whose source days_supply is negative."
+
+  rule_07:
+    id: include_trinetx_derived_clinical_events
+    enabled: true
+    when_true: "Retain source clinical events explicitly marked derived_by_TriNetX, with their provenance."
+    when_false: "Exclude source clinical events explicitly marked derived_by_TriNetX."
+
+  rule_08:
+    id: include_nlp_clinical_events
+    enabled: true
+    when_true: "Retain clinical events whose source_id identifies NLP, EHR-NLP, or HCO-NLP provenance."
+    when_false: "Exclude clinical events whose source_id identifies NLP, EHR-NLP, or HCO-NLP provenance."
+
+  rule_09:
+    id: include_ingredient_only_medications
+    enabled: true
+    when_true: "Include medication_ingredient records without a matching medication_drug unique_id."
+    when_false: "Exclude medication_ingredient records without a matching medication_drug unique_id."
+
+  rule_10:
+    id: reject_numeric_measurements_without_units
+    enabled: false
+    when_false: "Retain numeric measurements with absent or unmapped units and preserve supplied unit text."
+    when_true: "Exclude numeric measurements whose standardized unit_concept_id is NULL or 0."
+
+  rule_11:
+    id: reject_unmapped_categorical_results
+    enabled: false
+    when_false: "Retain categorical-only measurements with an unmapped result, preserving the source result text."
+    when_true: "Exclude categorical-only measurements with source result text but no mapped result concept."
+
+  rule_12:
+    id: include_resultless_measurements
+    enabled: true
+    when_true: "Retain otherwise eligible measurements with no numeric, categorical, or source-text result."
+    when_false: "Exclude measurements with no numeric, categorical, or source-text result after result mapping."

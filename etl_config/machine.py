@@ -26,7 +26,8 @@ SCHEMA = {
                     ("nextflow", "java", "duckdb", "python", "rscript", "bash", "numactl", "time")},
     "resources": {"cpus": "auto_count", "cpu_percent": "percent",
                   "memory": "auto_size", "memory_percent": "percent",
-                  "respect_available_memory": "bool", "duckdb_memory_percent": "percent"},
+                  "respect_available_memory": "bool", "allow_overcommit": "bool",
+                  "duckdb_memory_percent": "percent"},
     "numa_mode": "numa",
     "worker_policy": {"target_threads_per_worker": "count", "min_memory_per_worker": "size"},
     "scratch": {"spill_limit": "auto_size", "free_space_percent": "percent"},
@@ -44,8 +45,9 @@ SCHEMA = {
         "build_cdm": {"batch_count": "count", "serial_phases": SERIAL, "batches": PARALLEL,
                       "finalize": {name: {**PARALLEL, "person_chunk_size": "count"} for name in DOMAINS},
                       "log_duckdb_output": "bool"},
-        "final_omop_build": SERIAL,
-        "omop_dqd": {**SERIAL, "workers": "count", "keep_temp": "bool"},
+        "final_omop_build": {**SERIAL, "max_temp_size": "size"},
+        "omop_dqd": {**SERIAL, "workers": "count", "max_temp_size": "size",
+                     "keep_temp": "bool"},
     },
 }
 
@@ -252,7 +254,7 @@ def resolve_numa(mode, executable):
     return result
 
 
-def budget(value, capacity, percent, label, count=False):
+def budget(value, capacity, percent, label, count=False, allow_overcommit=False):
     if value == "auto":
         if capacity is None:
             fail(label, "automatic detection failed; provide an explicit value (see detection errors)")
@@ -265,19 +267,19 @@ def budget(value, capacity, percent, label, count=False):
         fail(label, "no usable capacity remains")
     # A fractional CPU quota still needs one software thread to make progress.
     limit = max(1, math.floor(capacity)) if count and capacity is not None else capacity
-    if limit is not None and value > limit:
+    if limit is not None and value > limit and not allow_overcommit:
         fail(label, f"requested {value} exceeds available capacity {limit}")
     return value
 
 
-def allocate_jobs(jobs, cpus, memory, spill, label):
+def allocate_jobs(jobs, cpus, memory, spill, label, allow_overcommit=False):
     """Allocate remaining capacity equally, capping automatic thread allocations."""
     resolved = [deepcopy(job) for job in jobs]
     for key, total in (("threads", cpus), ("memory", memory)):
         explicit = [job[key] for job in jobs if job[key] != "auto"]
         requested = sum(v if key == "threads" else size_bytes(v, label) for v in explicit)
         automatic = len(jobs) - len(explicit)
-        if requested + automatic > total:
+        if requested + automatic > total and not (key == "memory" and allow_overcommit and not automatic):
             fail(label, f"concurrent {key} allocations exceed budget {total}")
         share = (total - requested) // automatic if automatic else 0
         for job in resolved:
@@ -333,7 +335,8 @@ def resolve_machine(settings, temp_dir):
     scratch = result["scratch"]
     if scratch["spill_limit"] == "auto" and detected["scratch_free"] is None:
         fail("scratch.spill_limit", f"automatic detection failed: {detected['errors']}; set an explicit size")
-    spill = budget(scratch["spill_limit"], detected["scratch_free"], scratch["free_space_percent"], "scratch.spill_limit")
+    spill = budget(scratch["spill_limit"], detected["scratch_free"], scratch["free_space_percent"],
+                   "scratch.spill_limit", allow_overcommit=resources["allow_overcommit"])
     scratch["spill_limit"] = spill
     policy = result["worker_policy"]
     policy["min_memory_per_worker"] = size_bytes(policy["min_memory_per_worker"], "worker_policy.min_memory_per_worker")
@@ -341,11 +344,13 @@ def resolve_machine(settings, temp_dir):
     result["numa_mode"] = result["numa"]["mode"]
 
     def serial(phase, label):
-        phase.update(allocate_jobs([phase], cpus, pool, spill, label)[0])
+        phase.update(allocate_jobs([phase], cpus, pool, spill, label,
+                                   resources["allow_overcommit"])[0])
 
     def parallel(phase, label, work_units=None):
         workers = worker_count(phase, [phase], cpus, pool, policy, label, work_units)
-        phase.update(allocate_jobs([phase] * workers, cpus, pool, spill, label)[0])
+        phase.update(allocate_jobs([phase] * workers, cpus, pool, spill, label,
+                                   resources["allow_overcommit"])[0])
         phase["workers"] = workers
 
     stages = result["stages"]
@@ -364,7 +369,8 @@ def resolve_machine(settings, temp_dir):
         try:
             for wave in COUNT_WAVES[:2]:
                 jobs = [counts[name] for name in wave]
-                allocated = allocate_jobs(jobs, cpus, pool, spill, "duplicate_counts")
+                allocated = allocate_jobs(jobs, cpus, pool, spill, "duplicate_counts",
+                                          resources["allow_overcommit"])
                 if any(job["memory"] == "auto" and resolved["memory"] < policy["min_memory_per_worker"]
                        for job, resolved in zip(jobs, allocated)):
                     workers = 1
@@ -375,7 +381,8 @@ def resolve_machine(settings, temp_dir):
     for wave in COUNT_WAVES:
         for start in range(0, len(wave), workers):
             names = list(wave[start:start + workers])
-            allocated = allocate_jobs([counts[name] for name in names], cpus, pool, spill, "duplicate_counts")
+            allocated = allocate_jobs([counts[name] for name in names], cpus, pool, spill,
+                                      "duplicate_counts", resources["allow_overcommit"])
             counts.update(zip(names, allocated))
             counts["waves"].append(names)
     parallel(dedup["small_domains"], "deduplication.small_domains", work_units=4)
@@ -386,8 +393,15 @@ def resolve_machine(settings, temp_dir):
     parallel(build["batches"], "build_cdm.batches", work_units=build["batch_count"])
     for name in DOMAINS:
         parallel(build["finalize"][name], f"build_cdm.finalize.{name}")
-    serial(stages["final_omop_build"], "final_omop_build")
-    parallel(stages["omop_dqd"], "omop_dqd", work_units=1)
+    for name in ("final_omop_build", "omop_dqd"):
+        phase = stages[name]
+        if name == "final_omop_build":
+            serial(phase, name)
+        else:
+            parallel(phase, name, work_units=1)
+        phase["spill_limit"] = budget(phase["max_temp_size"], detected["scratch_free"],
+                                      100, f"{name}.max_temp_size",
+                                      allow_overcommit=resources["allow_overcommit"])
     return result
 
 

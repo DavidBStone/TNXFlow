@@ -30,6 +30,7 @@ TEMP_BASE="${TEMP_BASE:?Set TEMP_BASE through Nextflow}"
 TEMP_DIR="$TEMP_BASE"
 NUMACTL="${NUMACTL:?Set NUMACTL through Nextflow}"
 LOG_DUCKDB_OUTPUT="${LOG_DUCKDB_OUTPUT:?Set LOG_DUCKDB_OUTPUT through Nextflow}"
+CDM_POLICIES_JSON="${CDM_POLICIES_JSON:?Set CDM_POLICIES_JSON through Nextflow}"
 BATCH_COUNT="${BATCH_COUNT:?Set BATCH_COUNT through Nextflow}"
 PARALLEL_BATCH_JOBS="${PARALLEL_BATCH_JOBS:?Set PARALLEL_BATCH_JOBS through Nextflow}"
 FINALIZE_CONDITION_PARALLEL_JOBS="${FINALIZE_CONDITION_PARALLEL_JOBS:?Set FINALIZE_CONDITION_PARALLEL_JOBS through Nextflow}"
@@ -152,6 +153,7 @@ mkdir -p \
   "$BATCH_OUTPUT_DIR/observation/procedure" \
   "$BATCH_OUTPUT_DIR/observation/oncology_treatment" \
   "$BATCH_OUTPUT_DIR/observation/genomic" \
+  "$BATCH_OUTPUT_DIR/observation/lab_result" \
   "$BATCH_OUTPUT_DIR/episode_candidates" \
   "$FINALIZE_OUTPUT_DIR/condition" \
   "$FINALIZE_OUTPUT_DIR/condition_bridge" \
@@ -235,6 +237,7 @@ render_phase_sql() {
   PYTHONPATH="$RENDERER_ROOT${PYTHONPATH:+:$PYTHONPATH}" \
     "$PYTHON_BIN" -m etl_sql_renderer build-cdm \
     --template "$SQL_FILE" \
+    --cdm-policies-json "$CDM_POLICIES_JSON" \
     --output "$output_sql" \
     --phase "$phase" \
     --threads "$phase_threads" \
@@ -701,8 +704,11 @@ rm -f "$DB_FILE.wal"
 # Final logging
 ###############################################################################
 
-log "Final summary stats:"
+log "Source-event routing summary (before final-domain policy filters):"
 "${query_cmd[@]}" "$DB_FILE" -c "SELECT * FROM meta.summary_stats ORDER BY CASE WHEN source_table = 'TOTAL' THEN 1 ELSE 0 END, source_table;" </dev/null | tee -a "$LOG_FILE"
+
+log "Unsupported valid target domains (distinct source codes):"
+"${query_cmd[@]}" "$DB_FILE" -c "SELECT * FROM meta.unsupported_target_domains ORDER BY source_table, target_domain_id;" </dev/null | tee -a "$LOG_FILE"
 
 log "Final CDM row counts:"
 "${query_cmd[@]}" "$DB_FILE" -c "

@@ -53,6 +53,7 @@ NEXTFLOW_DIR=""
 NEXTFLOW_WORK_DIR=""
 NEXTFLOW_CACHE_DIR=""
 DUCKDB_BIN=""
+PYTHON_BIN=""
 CONFIG_SNAPSHOT=""
 STEPS_ARG=""
 REASON_ARG=""
@@ -80,6 +81,7 @@ while [[ $# -gt 0 ]]; do
     --nextflow-work-dir) NEXTFLOW_WORK_DIR="$2"; shift 2 ;;
     --nextflow-cache-dir) NEXTFLOW_CACHE_DIR="$2"; shift 2 ;;
     --duckdb-bin) DUCKDB_BIN="$2"; shift 2 ;;
+    --python-bin) PYTHON_BIN="$2"; shift 2 ;;
     --config-snapshot) CONFIG_SNAPSHOT="$2"; shift 2 ;;
     --steps) STEPS_ARG="$2"; shift 2 ;;
     --reason) REASON_ARG="$2"; shift 2 ;;
@@ -89,9 +91,10 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-for name in PROJECT_DIR STATE_DIR LOGS_DIR ETL_DIR SQL_DIR R_DIR WRAPPER_LOGS_DIR RAW_DIR DEDUP_CSV_DIR FORMATTED_DIR OMOP_DIR VOCAB_DIR DQD_OUTPUT_DIR TEMP_DIR OUTPUT_ROOT NEXTFLOW_DIR NEXTFLOW_WORK_DIR NEXTFLOW_CACHE_DIR DUCKDB_BIN; do
+for name in PROJECT_DIR STATE_DIR LOGS_DIR ETL_DIR SQL_DIR R_DIR WRAPPER_LOGS_DIR RAW_DIR DEDUP_CSV_DIR FORMATTED_DIR OMOP_DIR VOCAB_DIR DQD_OUTPUT_DIR TEMP_DIR OUTPUT_ROOT NEXTFLOW_DIR NEXTFLOW_WORK_DIR NEXTFLOW_CACHE_DIR DUCKDB_BIN PYTHON_BIN; do
   [[ -n "${!name}" ]] || { echo "Missing required setting: $name" >&2; exit 2; }
 done
+[[ -f "$CONFIG_SNAPSHOT" ]] || { echo "Missing configuration snapshot: $CONFIG_SNAPSHOT" >&2; exit 2; }
 
 # Snapshot files are private to this helper invocation and always cleaned up.
 mkdir -p "$TEMP_DIR"
@@ -109,6 +112,23 @@ trap 'exit 129' HUP
 export TMPDIR="$SNAPSHOT_DIR"
 
 STEPS=(RAW_DEDUP FORMAT_TRINETX DUPLICATE_CHECK DEDUPLICATION BUILD_CDM FINAL_OMOP_BUILD OMOP_DQD)
+POLICY_STAGES=(FORMAT_TRINETX DUPLICATE_CHECK DEDUPLICATION BUILD_CDM FINAL_OMOP_BUILD OMOP_DQD)
+"$PYTHON_BIN" -c '
+import json, sys
+with open(sys.argv[1], encoding="utf-8") as handle:
+    policies = json.load(handle)["cdm_policies"]
+    keys = policies["stage_fingerprints"]
+for stage in sys.argv[2:]:
+    print(keys[stage])
+print("1" if policies["resolved"]["include_oncology_and_genomics"] else "0")
+' "$CONFIG_SNAPSHOT" "${POLICY_STAGES[@]}" > "$SNAPSHOT_DIR/policy_keys"
+mapfile -t policy_keys < "$SNAPSHOT_DIR/policy_keys"
+[[ ${#policy_keys[@]} -eq $((${#POLICY_STAGES[@]} + 1)) ]] || { echo "Invalid CDM policy fingerprints in configuration snapshot" >&2; exit 2; }
+RULE_05_ENABLED="${policy_keys[-1]}"
+declare -A POLICY_FINGERPRINTS
+for index in "${!POLICY_STAGES[@]}"; do
+  POLICY_FINGERPRINTS["${POLICY_STAGES[$index]}"]="${policy_keys[$index]}"
+done
 VOCAB_FILES=(CONCEPT.csv CONCEPT_CPT4.csv CONCEPT_ANCESTOR.csv CONCEPT_CLASS.csv CONCEPT_RELATIONSHIP.csv CONCEPT_SYNONYM.csv DOMAIN.csv DRUG_STRENGTH.csv RELATIONSHIP.csv VOCABULARY.csv)
 META_FILES=(patient_cohort.csv readme.txt cohort_details.csv dataset_details.csv manifest.csv)
 FORMATTED_TABLES=(
@@ -220,11 +240,6 @@ raw_data_csvs() {
     sort
 }
 
-dedup_files() {
-  [[ -d "$DEDUP_CSV_DIR" ]] || return 0
-  { find "$DEDUP_CSV_DIR" -maxdepth 1 -type f -printf '%p\n' || true; } | sort
-}
-
 formatted_parquets() {
   [[ -d "$FORMATTED_DIR" ]] || return 0
   { find "$FORMATTED_DIR" -maxdepth 1 -type f -name '*.parquet' -printf '%p\n' || true; } | sort
@@ -260,7 +275,7 @@ renderer_code_deps() {
 code_deps() {
   case "$1" in
     RAW_DEDUP) printf '%s\n' "$ETL_DIR/dedup_trinetx.sh" ;;
-    FORMAT_TRINETX) printf '%s\n' "$ETL_DIR/run_format_trinetx.sh" "$SQL_DIR/format_trinetx.sql" ;;
+    FORMAT_TRINETX) printf '%s\n' "$ETL_DIR/run_format_trinetx.sh" "$SQL_DIR/format_trinetx.sql" "$ETL_DIR/etl_config/policies.py" ;;
     DUPLICATE_CHECK)
       printf '%s\n' "$ETL_DIR/run_trinetx_duplicate_check.sh" "$SQL_DIR/trinetx_duplicate_check.sql"
       renderer_code_deps duplicate_check
@@ -270,11 +285,11 @@ code_deps() {
       renderer_code_deps deduplication
       ;;
     BUILD_CDM)
-      printf '%s\n' "$ETL_DIR/run_build_cdm.sh" "$SQL_DIR/build_cdm.sql"
+      printf '%s\n' "$ETL_DIR/run_build_cdm.sh" "$SQL_DIR/build_cdm.sql" "$ETL_DIR/etl_config/policies.py"
       renderer_code_deps build_cdm
       ;;
     FINAL_OMOP_BUILD)
-      printf '%s\n' "$ETL_DIR/run_final_omop_build.sh" "$SQL_DIR/final_omop_build.sql"
+      printf '%s\n' "$ETL_DIR/run_final_omop_build.sh" "$SQL_DIR/final_omop_build.sql" "$ETL_DIR/etl_config/policies.py"
       renderer_code_deps final_omop_build
       ;;
     OMOP_DQD) printf '%s\n' "$ETL_DIR/run_omop_data_quality_check.sh" "$R_DIR/omop_data_quality_check.R" ;;
@@ -291,9 +306,14 @@ configuration_key() {
     FINAL_OMOP_BUILD) names=(ETL_DIR SQL_DIR RAW_DIR VOCAB_DIR OMOP_DIR DUCKDB_BIN) ;;
     OMOP_DQD) names=(ETL_DIR R_DIR OMOP_DIR DQD_OUTPUT_DIR) ;;
   esac
-  for name in "${names[@]}"; do
-    printf '%s\0%s\0' "$name" "${!name}"
-  done | sha256sum | cut -d ' ' -f 1
+  {
+    for name in "${names[@]}"; do
+      printf '%s\0%s\0' "$name" "${!name}"
+    done
+    if [[ "$1" != RAW_DEDUP ]]; then
+      printf 'cdm_policies\0%s\0' "${POLICY_FINGERPRINTS[$1]}"
+    fi
+  } | sha256sum | cut -d ' ' -f 1
 }
 
 configuration_current() {
@@ -337,7 +357,16 @@ normalize_state_key() {
 input_paths() {
   case "$1" in
     RAW_DEDUP) raw_data_csvs ;;
-    FORMAT_TRINETX) dedup_files ;;
+    FORMAT_TRINETX)
+      local name
+      for name in "${FORMATTED_TABLES[@]}"; do
+        if [[ "$RULE_05_ENABLED" == "0" ]]; then
+          case "$name" in oncology_treatment|tumor|tumor_properties|chemo_lines|genomic) continue ;; esac
+        fi
+        [[ -f "$DEDUP_CSV_DIR/$name.csv" ]] && printf '%s\n' "$DEDUP_CSV_DIR/$name.csv"
+      done
+      return 0
+      ;;
     DUPLICATE_CHECK) formatted_parquets ;;
     DEDUPLICATION)
       formatted_parquets
@@ -588,6 +617,9 @@ missing_source_reason() {
     FORMAT_TRINETX)
       [[ -d "$DEDUP_CSV_DIR" ]] || { echo "missing dedup CSV input directory: $DEDUP_CSV_DIR"; return 0; }
       for name in "${FORMATTED_TABLES[@]}"; do
+        if [[ "$RULE_05_ENABLED" == "0" ]]; then
+          case "$name" in oncology_treatment|tumor|tumor_properties|chemo_lines|genomic) continue ;; esac
+        fi
         [[ -f "$DEDUP_CSV_DIR/$name.csv" ]] || { echo "missing CSV input: $DEDUP_CSV_DIR/$name.csv"; return 0; }
       done
       ;;

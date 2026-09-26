@@ -12,7 +12,7 @@ while [[ $# -gt 0 ]]; do
   case "$option" in
     -h|--help)
       echo 'Usage: run_nextflow.sh [--mode plan|execute|accept] [--steps STEP,...] [--until STEP] [--reason TEXT]'
-      echo 'Edit repository paths.yaml and machine.yaml for configuration. CLI configuration overrides are not supported.'
+      echo 'Edit repository paths.yaml, machine.yaml, and cdm_policies.yaml for configuration. CLI configuration overrides are not supported.'
       exit 0 ;;
     --mode|--steps|--until|--reason)
       if [[ "$1" == *=* ]]; then value=${1#*=}; shift

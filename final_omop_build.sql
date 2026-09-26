@@ -7,8 +7,6 @@
 --   <raw_dir>
 --   <vocab_dir>
 --
--- Dummy date sentinel: DATE '1900-01-01' is used where cohort or observation-period dates would otherwise be NULL; original rows are preserved in meta tables.
---
 -- ============================================================
 
 -- Runtime behavior and final database initialization.
@@ -24,6 +22,7 @@ SET VARIABLE vocab_dir = '__VOCAB_DIR__';
 SET VARIABLE output_db = '__OUT_DB__';
 SET VARIABLE run_id = '__RUN_ID__';
 SET VARIABLE script_version = 'final_omop_build_v1';
+SET VARIABLE rule_03_enabled = true;
 
 ATTACH '__SRC_DB__' AS srcdb (READ_ONLY);
 
@@ -467,8 +466,6 @@ CREATE OR REPLACE TABLE vocab.source_to_concept_map (
 SELECT current_timestamp AS event_time, 'stage 4 finish: load standard vocabulary' AS stage_message;
 
 -- Populate cdm.observation_period from cdm.person.
--- The row set is anchored to cdm.person. Missing dates are archived in meta
--- and replaced with DATE '1900-01-01' when no approved date source is found.
 SELECT current_timestamp AS event_time, 'stage 5 start: populate observation_period' AS stage_message;
 
 CREATE OR REPLACE TEMP TABLE tmp_observation_date_candidates AS
@@ -570,26 +567,58 @@ SELECT
   observation_period_end_date
 FROM tmp_observation_period_by_person;
 
+-- Rule 03: remove persons whose inferred observation period is missing or reversed.
+CREATE OR REPLACE TEMP TABLE tmp_rule_03_excluded_person AS
+SELECT person_id
+FROM tmp_observation_period_numbered
+WHERE getvariable('rule_03_enabled')
+  AND (
+    observation_period_start_date IS NULL
+    OR observation_period_end_date IS NULL
+    OR observation_period_start_date > observation_period_end_date
+  );
+
+DELETE FROM cdm.episode_event
+WHERE episode_id IN (
+  SELECT e.episode_id
+  FROM cdm.episode AS e
+  JOIN tmp_rule_03_excluded_person AS x USING (person_id)
+);
+DELETE FROM cdm.condition_occurrence WHERE person_id IN (SELECT person_id FROM tmp_rule_03_excluded_person);
+DELETE FROM cdm.procedure_occurrence WHERE person_id IN (SELECT person_id FROM tmp_rule_03_excluded_person);
+DELETE FROM cdm.drug_exposure WHERE person_id IN (SELECT person_id FROM tmp_rule_03_excluded_person);
+DELETE FROM cdm.device_exposure WHERE person_id IN (SELECT person_id FROM tmp_rule_03_excluded_person);
+DELETE FROM cdm.measurement WHERE person_id IN (SELECT person_id FROM tmp_rule_03_excluded_person);
+DELETE FROM cdm.observation WHERE person_id IN (SELECT person_id FROM tmp_rule_03_excluded_person);
+DELETE FROM cdm.death WHERE person_id IN (SELECT person_id FROM tmp_rule_03_excluded_person);
+DELETE FROM cdm.episode WHERE person_id IN (SELECT person_id FROM tmp_rule_03_excluded_person);
+DELETE FROM cdm.visit_occurrence WHERE person_id IN (SELECT person_id FROM tmp_rule_03_excluded_person);
+DELETE FROM cdm.person WHERE person_id IN (SELECT person_id FROM tmp_rule_03_excluded_person);
+
 CREATE OR REPLACE TABLE meta.observation_period_null_dates AS
 SELECT
   observation_period_id,
   person_id,
   observation_period_start_date AS original_observation_period_start_date,
   observation_period_end_date AS original_observation_period_end_date,
-  DATE '1900-01-01' AS replacement_observation_period_start_date,
-  DATE '1900-01-01' AS replacement_observation_period_end_date
+  NULL::DATE AS replacement_observation_period_start_date,
+  NULL::DATE AS replacement_observation_period_end_date
 FROM tmp_observation_period_numbered
-WHERE observation_period_start_date IS NULL
-   OR observation_period_end_date IS NULL;
+WHERE NOT getvariable('rule_03_enabled')
+  AND (
+    observation_period_start_date IS NULL
+    OR observation_period_end_date IS NULL
+  );
 
 INSERT INTO cdm.observation_period
 SELECT
   observation_period_id,
   person_id,
-  COALESCE(observation_period_start_date, DATE '1900-01-01') AS observation_period_start_date,
-  COALESCE(observation_period_end_date, DATE '1900-01-01') AS observation_period_end_date,
-  44814725::INTEGER AS period_type_concept_id
-FROM tmp_observation_period_numbered;
+  observation_period_start_date,
+  observation_period_end_date,
+  32882::INTEGER AS period_type_concept_id -- Standard algorithm from EHR
+FROM tmp_observation_period_numbered
+ANTI JOIN tmp_rule_03_excluded_person AS x USING (person_id);
 
 SELECT current_timestamp AS event_time, 'stage 5 finish: populate observation_period' AS stage_message;
 
@@ -720,7 +749,7 @@ SELECT
   cohort_name AS cohort_definition_name,
   concat('TriNetX cohort membership for ', cohort_name, '; total_patient_records=', total_patient_records) AS cohort_definition_description,
   32882::INTEGER AS definition_type_concept_id,
-  'cohort_start_date = first cdm.measurement.measurement_date where measurement_concept_id is in the curated 71-concept COVID-test Measurement set; DATE ''1900-01-01'' is used when absent and original null-date rows are preserved in meta null-date tables' AS cohort_definition_syntax,
+  'cohort_start_date and cohort_end_date = first cdm.measurement.measurement_date where measurement_concept_id is in the curated 71-concept COVID-test Measurement set; memberships without that date are excluded' AS cohort_definition_syntax,
   1147314::INTEGER AS subject_concept_id,
   CASE
     WHEN dd.date_created IS NOT NULL AND length(dd.date_created) = 8 THEN omop_date_yyyymmdd(dd.date_created)
@@ -764,6 +793,8 @@ SELECT
 FROM read_csv(getvariable('raw_dir') || '/patient_cohort.csv', header = true, all_varchar = true) AS pc
 JOIN srcdb.stage.person_bridge AS pb
   ON pb.patient_id = pc.patient_id
+JOIN cdm.person AS p
+  ON p.person_id = pb.person_id
 LEFT JOIN tmp_covid_test_dates AS ctd
   ON ctd.person_id = pb.person_id;
 
@@ -773,21 +804,20 @@ SELECT
   c.subject_id,
   c.cohort_start_date AS original_cohort_start_date,
   c.cohort_end_date AS original_cohort_end_date,
-  DATE '1900-01-01' AS replacement_cohort_start_date,
-  DATE '1900-01-01' AS replacement_cohort_end_date
+  NULL::DATE AS replacement_cohort_start_date,
+  NULL::DATE AS replacement_cohort_end_date
 FROM tmp_cohort_candidates AS c
-LEFT JOIN meta.observation_period_null_dates AS opn
-  ON opn.person_id = c.subject_id
-WHERE (c.cohort_start_date IS NULL OR c.cohort_end_date IS NULL)
-  AND opn.person_id IS NULL;
+WHERE c.cohort_start_date IS NULL OR c.cohort_end_date IS NULL;
 
 INSERT INTO cohort.cohort
 SELECT
   cohort_definition_id,
   subject_id,
-  COALESCE(cohort_start_date, DATE '1900-01-01') AS cohort_start_date,
-  COALESCE(cohort_end_date, DATE '1900-01-01') AS cohort_end_date
-FROM tmp_cohort_candidates;
+  cohort_start_date,
+  cohort_end_date
+FROM tmp_cohort_candidates
+WHERE cohort_start_date IS NOT NULL
+  AND cohort_end_date IS NOT NULL;
 
 SELECT current_timestamp AS event_time, 'stage 8 finish: populate cohort' AS stage_message;
 
@@ -867,10 +897,9 @@ FROM (
     ('output_database', getvariable('output_db')),
     ('cdm_version_target', '5.4'),
     ('cohort_rows', (SELECT COUNT(*)::VARCHAR FROM cohort.cohort)),
-    ('cohort_dummy_date_rows', (SELECT COUNT(*)::VARCHAR FROM cohort.cohort WHERE cohort_start_date = DATE '1900-01-01' OR cohort_end_date = DATE '1900-01-01')),
     ('cohort_null_date_archive_rows', (SELECT COUNT(*)::VARCHAR FROM meta.cohort_null_dates)),
     ('observation_period_rows', (SELECT COUNT(*)::VARCHAR FROM cdm.observation_period)),
-    ('observation_period_dummy_date_rows', (SELECT COUNT(*)::VARCHAR FROM cdm.observation_period WHERE observation_period_start_date = DATE '1900-01-01' OR observation_period_end_date = DATE '1900-01-01')),
+    ('observation_period_null_date_rows', (SELECT COUNT(*)::VARCHAR FROM cdm.observation_period WHERE observation_period_start_date IS NULL OR observation_period_end_date IS NULL)),
     ('observation_period_null_date_archive_rows', (SELECT COUNT(*)::VARCHAR FROM meta.observation_period_null_dates))
 ) AS t(metric, value);
 

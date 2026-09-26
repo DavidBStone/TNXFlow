@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import sys
 from collections.abc import Sequence
 from pathlib import Path
@@ -62,6 +63,7 @@ def _render_deduplication(args: argparse.Namespace) -> None:
 
 def _render_build_cdm(args: argparse.Namespace) -> None:
     settings = build_cdm.Settings(
+        cdm_policies=json.loads(args.cdm_policies_json),
         phase=args.phase,
         threads=args.threads,
         memory_limit=args.memory_limit,
@@ -91,6 +93,7 @@ def _render_build_cdm(args: argparse.Namespace) -> None:
 
 def _render_final_omop_build(args: argparse.Namespace) -> None:
     settings = final_omop_build.Settings(
+        cdm_policies=json.loads(args.cdm_policies_json),
         source_db=args.source_db,
         raw_dir=args.raw_dir,
         vocab_dir=args.vocab_dir,
@@ -187,6 +190,7 @@ def _add_deduplication_parser(subparsers: argparse._SubParsersAction) -> None:
 def _add_build_cdm_parser(subparsers: argparse._SubParsersAction) -> None:
     parser = subparsers.add_parser("build-cdm", help="Render a CDM-build SQL phase")
     _add_template_output(parser)
+    parser.add_argument("--cdm-policies-json", required=True)
     parser.add_argument("--phase", required=True, choices=BUILD_CDM_PHASES)
     _add_runtime_settings(parser)
     parser.add_argument("--tnx-dir", required=True, type=_nonempty)
@@ -226,6 +230,7 @@ def _add_final_omop_build_parser(subparsers: argparse._SubParsersAction) -> None
         "final-omop-build", help="Render final OMOP packaging SQL"
     )
     _add_template_output(parser)
+    parser.add_argument("--cdm-policies-json", required=True)
     parser.add_argument("--source-db", required=True, type=_nonempty)
     parser.add_argument("--raw-dir", required=True, type=_nonempty)
     parser.add_argument("--vocab-dir", required=True, type=_nonempty)

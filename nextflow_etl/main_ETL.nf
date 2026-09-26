@@ -2,7 +2,7 @@
 
 nextflow.enable.dsl = 2
 
-// Read paths and machine settings from the same immutable preflight snapshot.
+// Read paths, machine settings, and CDM policies from the same preflight snapshot.
 // JsonSlurperClassic returns ordinary maps suitable for Nextflow value inputs.
 def snapshotConfiguration() {
     def forbidden = params.keySet().findAll { name -> !(name in ['mode', 'steps', 'until', 'reason']) }
@@ -11,11 +11,14 @@ def snapshotConfiguration() {
     if (!location) throw new IllegalArgumentException('Missing preflight snapshot. Launch through bin/run_nextflow.sh.')
     def snapshot = new groovy.json.JsonSlurperClassic().parseText(new File(location).text)
     if (snapshot.snapshot_version != 1 || snapshot.config_version != 1 ||
-        !(snapshot.resolved instanceof Map) || snapshot.machine?.resolved?.config_version != 1) {
+        !(snapshot.resolved instanceof Map) || snapshot.machine?.resolved?.config_version != 1 ||
+        snapshot.cdm_policies?.supplied?.config_version != 1 ||
+        !(snapshot.cdm_policies?.resolved instanceof Map)) {
         throw new IllegalArgumentException('Invalid preflight configuration snapshot')
     }
     log.info "Configuration snapshot: ${location}"
-    [paths: snapshot.resolved, machine: snapshot.machine.resolved]
+    [paths: snapshot.resolved, machine: snapshot.machine.resolved,
+     policies: snapshot.cdm_policies.resolved]
 }
 
 def validModes() {
@@ -49,6 +52,18 @@ def shellQuote(value) {
     "'" + value.toString().replace("'", "'\"'\"'") + "'"
 }
 
+def policyEnvironment(policies, stage) {
+    def values
+    if (stage == 'format_trinetx') {
+        values = [RULE_01_ENABLED: policies.reject_reversed_encounter_dates ? 1 : 0,
+                  RULE_02_ENABLED: policies.reject_persons_without_birth_year ? 1 : 0,
+                  RULE_05_ENABLED: policies.include_oncology_and_genomics ? 1 : 0]
+    } else {
+        values = [CDM_POLICIES_JSON: groovy.json.JsonOutput.toJson(policies)]
+    }
+    values.collect { name, value -> "${name}=${shellQuote(value)}" }.join(' ')
+}
+
 def stateArgs(paths, machine) {
     def options = paths.collectEntries { name, value ->
         def option = [logs_dir: 'wrapper-logs-dir', nextflow_logs_dir: 'logs-dir']
@@ -56,6 +71,7 @@ def stateArgs(paths, machine) {
         [(option): value]
     }
     options['duckdb-bin'] = machine.executables.duckdb
+    options['python-bin'] = machine.executables.python
     options['config-snapshot'] = System.getenv('ETL_CONFIG_SNAPSHOT')
     options.collect { name, value -> "--${name} ${shellQuote(value)}" }.join(' ')
 }
@@ -273,6 +289,7 @@ process FORMAT_TRINETX {
     input:
     val paths
     val machine
+    val policies
     path upstream_marker
 
     output:
@@ -292,7 +309,7 @@ process FORMAT_TRINETX {
 
     if [[ "\$state_rc" -eq 0 ]]; then
         set +e
-        env ${machineEnvironment('format_trinetx', machine)} \\
+        env ${machineEnvironment('format_trinetx', machine)} ${policyEnvironment(policies, 'format_trinetx')} \\
         IN_DIR=${shellQuote(paths.dedup_csv_dir)} \\
         OUT_DIR=${shellQuote(paths.formatted_dir)} \\
         LOG_DIR=${shellQuote(paths.logs_dir)} \\
@@ -436,6 +453,7 @@ process BUILD_CDM {
     input:
     val paths
     val machine
+    val policies
     path upstream_marker
 
     output:
@@ -455,7 +473,7 @@ process BUILD_CDM {
 
     if [[ "\$state_rc" -eq 0 ]]; then
         set +e
-        env ${machineEnvironment('build_cdm', machine)} \\
+        env ${machineEnvironment('build_cdm', machine)} ${policyEnvironment(policies, 'build_cdm')} \\
         TNX_DIR=${shellQuote(paths.formatted_dir)} \\
         OUT_DIR=${shellQuote(paths.omop_dir)} \\
         VOCAB_DIR=${shellQuote(paths.vocab_dir)} \\
@@ -492,6 +510,7 @@ process FINAL_OMOP_BUILD {
     input:
     val paths
     val machine
+    val policies
     path upstream_marker
 
     output:
@@ -511,7 +530,7 @@ process FINAL_OMOP_BUILD {
 
     if [[ "\$state_rc" -eq 0 ]]; then
         set +e
-        env ${machineEnvironment('final_omop_build', machine)} \\
+        env ${machineEnvironment('final_omop_build', machine)} ${policyEnvironment(policies, 'final_omop_build')} \\
         RAW_DIR=${shellQuote(paths.raw_dir)} \\
         OMOP_DIR=${shellQuote(paths.omop_dir)} \\
         VOCAB_DIR=${shellQuote(paths.vocab_dir)} \\
@@ -598,6 +617,7 @@ workflow {
     def configuration = snapshotConfiguration()
     def paths = configuration.paths
     def machine = configuration.machine
+    def policies = configuration.policies
     validateParams()
 
     if (params.mode.toString() == 'plan') {
@@ -606,11 +626,11 @@ workflow {
         ACCEPT_STATE(paths, machine)
     } else if (params.mode.toString() == 'execute') {
         raw_dedup_done = RAW_DEDUP(paths, machine)
-        format_done = FORMAT_TRINETX(paths, machine, raw_dedup_done)
+        format_done = FORMAT_TRINETX(paths, machine, policies, raw_dedup_done)
         duplicate_check_done = DUPLICATE_CHECK(paths, machine, format_done)
         deduplication_done = DEDUPLICATION(paths, machine, duplicate_check_done)
-        build_cdm_done = BUILD_CDM(paths, machine, deduplication_done)
-        final_omop_done = FINAL_OMOP_BUILD(paths, machine, build_cdm_done)
+        build_cdm_done = BUILD_CDM(paths, machine, policies, deduplication_done)
+        final_omop_done = FINAL_OMOP_BUILD(paths, machine, policies, build_cdm_done)
         OMOP_DQD(paths, machine, final_omop_done)
     }
 }

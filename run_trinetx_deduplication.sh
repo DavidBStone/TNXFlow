@@ -18,6 +18,7 @@ TNX_DIR="${TNX_DIR:?Set TNX_DIR through Nextflow}"
 DUPCHECK_DB="$TNX_DIR/trinetx_duplicate_check.duckdb"
 DB_FILE="$TNX_DIR/deduplication.duckdb"
 SQL_FILE="${SQL_FILE:?Set SQL_FILE through Nextflow}"
+DEDUPLICATION_PLAN_JSON="${DEDUPLICATION_PLAN_JSON:?Set DEDUPLICATION_PLAN_JSON through Nextflow}"
 LOG_DIR="${LOG_DIR:?Set LOG_DIR through Nextflow}"
 TEMP_BASE="${TEMP_BASE:?Set TEMP_BASE through Nextflow}"
 DUCKDB_BIN="${DUCKDB_BIN:?Set DUCKDB_BIN through Nextflow}"
@@ -182,7 +183,7 @@ render_sql() {
   local spill_name
   case "$phase" in
     duplicate_counts) spill_name="${selector^^}_COUNT_MAX_TEMP_SIZE" ;;
-    consolidate) spill_name=COUNT_CONSOLIDATION_MAX_TEMP_SIZE ;;
+    consolidate|type3_map) spill_name=COUNT_CONSOLIDATION_MAX_TEMP_SIZE ;;
     domain)
       case "$selector" in
         lab_result|medication_ingredient) spill_name=DOMAIN_LARGE_MAX_TEMP_SIZE ;;
@@ -218,7 +219,8 @@ render_sql() {
     --procedure-count-db "$(duplicate_count_db_path procedure)" \
     --diagnosis-count-db "$(duplicate_count_db_path diagnosis)" \
     --vitals-count-db "$(duplicate_count_db_path vitals)" \
-    --medication-count-db "$(duplicate_count_db_path medication)"
+    --medication-count-db "$(duplicate_count_db_path medication)" \
+    --execution-plan-json "$EXECUTION_PLAN_JSON"
 }
 
 run_duckdb_phase() {
@@ -313,6 +315,13 @@ run_duplicate_counts() {
   run_one_duplicate_count medication "$MEDICATION_COUNT_THREADS" "$MEDICATION_COUNT_MEM_LIMIT"
 }
 
+run_type3_map() {
+  local sql="$PHASE_SQL_DIR/00_type3_map.sql"
+  render_sql type3_map "$sql" "$DUCKDB_TEMP_DIR/type3_map" \
+    "$COUNT_CONSOLIDATION_THREADS" "$COUNT_CONSOLIDATION_MEM_LIMIT"
+  run_duckdb_phase type3_map "$STAGE_DB" "$sql" "$WORKDIR/00_type3_map"
+}
+
 run_consolidate_duplicate_counts() {
   local sql="$PHASE_SQL_DIR/00_consolidate_duplicate_counts.sql"
   render_sql consolidate "$sql" "$DUCKDB_TEMP_DIR/consolidate_duplicate_counts" "$COUNT_CONSOLIDATION_THREADS" "$COUNT_CONSOLIDATION_MEM_LIMIT"
@@ -360,7 +369,7 @@ run_domain_group_parallel() {
   local -a wave=()
   local domain
   for domain in "${domains[@]}"; do
-    log "Queueing domain rewrite: $domain"
+    log "Queueing domain worker: $domain"
     run_one_domain "$domain" &
     wave+=("$!")
     if (( ${#wave[@]} >= DOMAIN_PARALLEL_JOBS )); then
@@ -376,14 +385,14 @@ run_domain_group_parallel() {
 run_domains() {
   local -a small_domains=(procedure medication_drug diagnosis vitals)
   local -a large_domains=(lab_result medication_ingredient)
-  log "Starting Step 3 domain rewrites: small=(${small_domains[*]}) large=(${large_domains[*]}) parallel_jobs=$DOMAIN_PARALLEL_JOBS"
+  log "Starting domain workers: small=(${small_domains[*]}) large=(${large_domains[*]}) parallel_jobs=$DOMAIN_PARALLEL_JOBS"
   run_domain_group_parallel "${small_domains[@]}"
   local domain
   for domain in "${large_domains[@]}"; do
-    log "Starting large-domain rewrite serially: $domain"
+    log "Starting large-domain worker serially: $domain"
     run_one_domain "$domain"
   done
-  log "All requested Step 3 domain rewrites completed"
+  log "All domain workers completed"
 }
 
 merge_one_domain() {
@@ -472,6 +481,22 @@ fi
 ###############################################################################
 
 validate_inputs
+TYPE_3_GROUP_COUNT="$("$DUCKDB_BIN" -readonly "$DUPCHECK_DB" -noheader -csv -c \
+  'SELECT COUNT(*) FROM dupcheck.type_3_duplicate_groups' </dev/null)"
+[[ "$TYPE_3_GROUP_COUNT" =~ ^[0-9]+$ ]] || { echo "Invalid Type 3 group count: $TYPE_3_GROUP_COUNT" >&2; exit 1; }
+TYPE_2_CANDIDATE_COUNT="$("$DUCKDB_BIN" -readonly "$DUPCHECK_DB" -noheader -csv -c \
+  'SELECT COUNT(*) FROM dupcheck.type_2_unique_duplicate_encounters' </dev/null)"
+[[ "$TYPE_2_CANDIDATE_COUNT" =~ ^[0-9]+$ ]] || { echo "Invalid Type 2 candidate count: $TYPE_2_CANDIDATE_COUNT" >&2; exit 1; }
+EXECUTION_PLAN_JSON="$(PYTHONPATH="$RENDERER_ROOT${PYTHONPATH:+:$PYTHONPATH}" \
+  "$PYTHON_BIN" -c 'import json, sys; from etl_config.deduplication.plan import resolve_execution; print(json.dumps(resolve_execution(json.loads(sys.argv[3]), int(sys.argv[1]), int(sys.argv[2])), separators=(",", ":")))' \
+  "$TYPE_3_GROUP_COUNT" "$TYPE_2_CANDIDATE_COUNT" "$DEDUPLICATION_PLAN_JSON")"
+mapfile -t ACTION_FLAGS < <("$PYTHON_BIN" -c \
+  'import json,sys; p=json.loads(sys.argv[1]); print(int(p["run_count_workers"])); print(int(p["type_3_reassign"])); print(int(p["bypass"])); print(int(p["type_2_counts"]))' \
+  "$EXECUTION_PLAN_JSON")
+RUN_COUNT_WORKERS="${ACTION_FLAGS[0]}"
+RUN_TYPE3_MAP="${ACTION_FLAGS[1]}"
+BYPASS="${ACTION_FLAGS[2]}"
+RUN_TYPE2="${ACTION_FLAGS[3]}"
 
 ###############################################################################
 # Execution staging
@@ -495,6 +520,10 @@ validate_inputs
   echo "DOMAIN_DB_DIR            : $DOMAIN_DB_DIR"
   echo "DUPLICATE_COUNT_DB_DIR   : $DUPLICATE_COUNT_DB_DIR"
   echo "DUPLICATE_COUNT_SCHEDULE : $DUPLICATE_COUNT_SCHEDULE"
+  echo "DEDUPLICATION_PLAN       : $DEDUPLICATION_PLAN_JSON"
+  echo "TYPE_3_GROUP_COUNT       : $TYPE_3_GROUP_COUNT"
+  echo "TYPE_2_CANDIDATE_COUNT   : $TYPE_2_CANDIDATE_COUNT"
+  echo "POLICY_EXECUTION         : $EXECUTION_PLAN_JSON"
   echo "COUNT_CONSOLIDATION      : $COUNT_CONSOLIDATION_THREADS / $COUNT_CONSOLIDATION_MEM_LIMIT"
   echo "PREP_THREADS/MEM         : $PREP_THREADS / $PREP_MEM_LIMIT"
   echo "MAP_THREADS/MEM          : $MAP_THREADS / $MAP_MEM_LIMIT"
@@ -514,10 +543,19 @@ validate_inputs
 # Processing
 ###############################################################################
 
-run_duplicate_counts
-run_consolidate_duplicate_counts
+if [[ "$RUN_COUNT_WORKERS" == "1" ]]; then run_duplicate_counts; fi
+if [[ "$RUN_TYPE3_MAP" == "1" ]]; then run_type3_map; fi
+if [[ "$BYPASS" == "0" ]]; then run_consolidate_duplicate_counts; fi
 run_prep
-run_map
+if [[ "$RUN_TYPE2" == "1" && "$BYPASS" == "0" ]]; then run_map; fi
+if [[ "$RUN_TYPE2" == "1" && "$BYPASS" == "0" ]]; then
+  REDATE_CANDIDATE_COUNT="$("$DUCKDB_BIN" -readonly "$STAGE_DB" -noheader -csv -c \
+    'SELECT COUNT(*) FROM mapstage.redate_candidates' </dev/null)"
+  [[ "$REDATE_CANDIDATE_COUNT" =~ ^[0-9]+$ ]] || { log "Invalid re-date candidate count: $REDATE_CANDIDATE_COUNT"; exit 1; }
+  EXECUTION_PLAN_JSON="$("$PYTHON_BIN" -c \
+    'import json,sys; p=json.loads(sys.argv[1]); p["collect_redate_extrema"] = p["collect_redate_extrema"] and int(sys.argv[2]) > 0; print(json.dumps(p,separators=(",",":")))' \
+    "$EXECUTION_PLAN_JSON" "$REDATE_CANDIDATE_COUNT")"
+fi
 run_domains
 run_merge
 run_finalize

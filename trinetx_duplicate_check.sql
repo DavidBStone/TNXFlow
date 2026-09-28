@@ -38,6 +38,7 @@ SET VARIABLE tnx_dir = '__TNX_DIR__';
 
 -- Start with a clean working schema so reruns do not accidentally reuse
 -- tables from a previous execution.
+-- >>> DETECT START
 DROP SCHEMA IF EXISTS dupcheck CASCADE;
 CREATE SCHEMA dupcheck;
 
@@ -70,6 +71,31 @@ FROM parquet_scan(getvariable('tnx_dir') || '/diagnosis.parquet');
 CREATE OR REPLACE VIEW dupcheck.procedure AS
 SELECT *
 FROM parquet_scan(getvariable('tnx_dir') || '/procedure.parquet');
+
+-- A populated encounter ID assigned to different patients needs patient-scoped
+-- Type 2 counts and may need re-keying in the following stage.
+CREATE OR REPLACE TABLE dupcheck.type_3_duplicate_groups AS
+WITH grouped AS (
+    SELECT encounter_id, COUNT(*) AS duplicate_group_row_count,
+           COUNT(DISTINCT patient_id) AS duplicate_group_distinct_patient_id_count
+    FROM dupcheck.encounter
+    WHERE encounter_id IS NOT NULL
+    GROUP BY encounter_id
+    HAVING COUNT(DISTINCT patient_id) > 1
+)
+SELECT ROW_NUMBER() OVER (ORDER BY encounter_id) AS duplicate_group_id,
+       encounter_id, duplicate_group_row_count,
+       duplicate_group_distinct_patient_id_count
+FROM grouped;
+
+CREATE OR REPLACE TABLE dupcheck.type_3_unique_encounters AS
+SELECT DISTINCT e.patient_id, e.encounter_id
+FROM dupcheck.encounter AS e
+INNER JOIN dupcheck.type_3_duplicate_groups AS g
+    ON e.encounter_id = g.encounter_id
+WHERE e.patient_id IS NOT NULL;
+
+CHECKPOINT;
 
 -- ------------------------------------------------------------
 -- Type 1:
@@ -164,47 +190,61 @@ GROUP BY
 
 CHECKPOINT;
 
+-- >>> COUNTS START
+
 -- Sparse count views emit rows only for Type 2 encounter dates having raw
 -- rows in the corresponding domain. Joins deliberately remain encounter-only.
 CREATE OR REPLACE VIEW dupcheck.type_2_lab_counts AS
 SELECT t2.duplicate_group_id, t2.patient_id, t2.encounter_id, t2.start_date,
        COUNT(*)::BIGINT AS total_count,
        COUNT(*) FILTER (WHERE d.date = t2.start_date)::BIGINT AS date_matched_row_count,
-       true AS lab_result_has_rows
+       true AS lab_result_has_rows,
+       COUNT(*) FILTER (WHERE d.patient_id = t2.patient_id)::BIGINT AS raw_reference_count,
+       COUNT(*) FILTER (WHERE d.patient_id = t2.patient_id
+                            AND d.date = t2.start_date)::BIGINT AS raw_date_matched_count
 FROM dupcheck.lab_result AS d
-INNER JOIN dupcheck.type_2_unique_duplicate_encounters AS t2 ON d.encounter_id = t2.encounter_id
+INNER JOIN dupcheck.type_2_unique_duplicate_encounters AS t2 ON d.encounter_id = t2.encounter_id __PATIENT_JOIN_D__
 GROUP BY t2.duplicate_group_id, t2.patient_id, t2.encounter_id, t2.start_date;
 
 CREATE OR REPLACE VIEW dupcheck.type_2_vitals_counts AS
 SELECT t2.duplicate_group_id, t2.patient_id, t2.encounter_id, t2.start_date,
        COUNT(*)::BIGINT AS total_count,
        COUNT(*) FILTER (WHERE d.date = t2.start_date)::BIGINT AS date_matched_row_count,
-       true AS vitals_has_rows
+       true AS vitals_has_rows,
+       COUNT(*) FILTER (WHERE d.patient_id = t2.patient_id)::BIGINT AS raw_reference_count,
+       COUNT(*) FILTER (WHERE d.patient_id = t2.patient_id
+                            AND d.date = t2.start_date)::BIGINT AS raw_date_matched_count
 FROM dupcheck.vitals_signs AS d
-INNER JOIN dupcheck.type_2_unique_duplicate_encounters AS t2 ON d.encounter_id = t2.encounter_id
+INNER JOIN dupcheck.type_2_unique_duplicate_encounters AS t2 ON d.encounter_id = t2.encounter_id __PATIENT_JOIN_D__
 GROUP BY t2.duplicate_group_id, t2.patient_id, t2.encounter_id, t2.start_date;
 
 CREATE OR REPLACE VIEW dupcheck.type_2_diagnosis_counts AS
 SELECT t2.duplicate_group_id, t2.patient_id, t2.encounter_id, t2.start_date,
        COUNT(*)::BIGINT AS total_count,
        COUNT(*) FILTER (WHERE d.date = t2.start_date)::BIGINT AS date_matched_row_count,
-       true AS diagnosis_has_rows
+       true AS diagnosis_has_rows,
+       COUNT(*) FILTER (WHERE d.patient_id = t2.patient_id)::BIGINT AS raw_reference_count,
+       COUNT(*) FILTER (WHERE d.patient_id = t2.patient_id
+                            AND d.date = t2.start_date)::BIGINT AS raw_date_matched_count
 FROM dupcheck.diagnosis AS d
-INNER JOIN dupcheck.type_2_unique_duplicate_encounters AS t2 ON d.encounter_id = t2.encounter_id
+INNER JOIN dupcheck.type_2_unique_duplicate_encounters AS t2 ON d.encounter_id = t2.encounter_id __PATIENT_JOIN_D__
 GROUP BY t2.duplicate_group_id, t2.patient_id, t2.encounter_id, t2.start_date;
 
 CREATE OR REPLACE VIEW dupcheck.type_2_procedure_counts AS
 SELECT t2.duplicate_group_id, t2.patient_id, t2.encounter_id, t2.start_date,
        COUNT(*)::BIGINT AS total_count,
        COUNT(*) FILTER (WHERE d.date = t2.start_date)::BIGINT AS date_matched_row_count,
-       true AS procedure_has_rows
+       true AS procedure_has_rows,
+       COUNT(*) FILTER (WHERE d.patient_id = t2.patient_id)::BIGINT AS raw_reference_count,
+       COUNT(*) FILTER (WHERE d.patient_id = t2.patient_id
+                            AND d.date = t2.start_date)::BIGINT AS raw_date_matched_count
 FROM dupcheck.procedure AS d
-INNER JOIN dupcheck.type_2_unique_duplicate_encounters AS t2 ON d.encounter_id = t2.encounter_id
+INNER JOIN dupcheck.type_2_unique_duplicate_encounters AS t2 ON d.encounter_id = t2.encounter_id __PATIENT_JOIN_D__
 GROUP BY t2.duplicate_group_id, t2.patient_id, t2.encounter_id, t2.start_date;
 
 CREATE OR REPLACE VIEW dupcheck.type_2_medication_counts AS
 WITH type_2_encounters AS (
-    SELECT DISTINCT encounter_id FROM dupcheck.type_2_unique_duplicate_encounters
+    SELECT DISTINCT patient_id, encounter_id FROM dupcheck.type_2_unique_duplicate_encounters
 ), medication_events AS (
     SELECT
         md.patient_id,
@@ -213,7 +253,7 @@ WITH type_2_encounters AS (
         md.start_date AS event_date
     FROM dupcheck.medication_drug AS md
     INNER JOIN type_2_encounters AS t2
-        ON md.encounter_id = t2.encounter_id
+        ON md.encounter_id = t2.encounter_id __PATIENT_JOIN_MD__
     WHERE md.unique_id IS NOT NULL
 
     UNION
@@ -225,7 +265,7 @@ WITH type_2_encounters AS (
         mi.start_date AS event_date
     FROM dupcheck.medication_ingredient AS mi
     INNER JOIN type_2_encounters AS t2
-        ON mi.encounter_id = t2.encounter_id
+        ON mi.encounter_id = t2.encounter_id __PATIENT_JOIN_MI__
     WHERE mi.unique_id IS NOT NULL
 ),
 unique_counts AS (
@@ -238,7 +278,7 @@ unique_counts AS (
         COUNT(*) FILTER (WHERE me.event_date = t2.start_date)::BIGINT AS date_matched_row_count
     FROM dupcheck.type_2_unique_duplicate_encounters AS t2
     INNER JOIN medication_events AS me
-        ON t2.encounter_id = me.encounter_id
+        ON t2.encounter_id = me.encounter_id __PATIENT_JOIN_ME__
     GROUP BY
         t2.duplicate_group_id,
         t2.patient_id,
@@ -251,10 +291,18 @@ drug_rows AS (
         t2.patient_id,
         t2.encounter_id,
         t2.start_date,
-        true AS medication_drug_has_rows
+        true AS medication_drug_has_rows,
+        COUNT(*) FILTER (WHERE md.patient_id = t2.patient_id)::BIGINT AS raw_reference_count,
+        COUNT(*) FILTER (WHERE md.patient_id = t2.patient_id
+                            AND md.start_date = t2.start_date)::BIGINT AS raw_date_matched_count,
+        COUNT(*) FILTER (WHERE md.patient_id = t2.patient_id
+                            AND md.unique_id IS NULL)::BIGINT AS null_id_count,
+        COUNT(*) FILTER (WHERE md.patient_id = t2.patient_id
+                            AND md.unique_id IS NULL
+                            AND md.start_date = t2.start_date)::BIGINT AS null_id_date_count
     FROM dupcheck.type_2_unique_duplicate_encounters AS t2
     INNER JOIN dupcheck.medication_drug AS md
-        ON t2.encounter_id = md.encounter_id
+        ON t2.encounter_id = md.encounter_id __PATIENT_JOIN_MD__
     GROUP BY
         t2.duplicate_group_id,
         t2.patient_id,
@@ -267,10 +315,18 @@ ingredient_rows AS (
         t2.patient_id,
         t2.encounter_id,
         t2.start_date,
-        true AS medication_ingredient_has_rows
+        true AS medication_ingredient_has_rows,
+        COUNT(*) FILTER (WHERE mi.patient_id = t2.patient_id)::BIGINT AS raw_reference_count,
+        COUNT(*) FILTER (WHERE mi.patient_id = t2.patient_id
+                            AND mi.start_date = t2.start_date)::BIGINT AS raw_date_matched_count,
+        COUNT(*) FILTER (WHERE mi.patient_id = t2.patient_id
+                            AND mi.unique_id IS NULL)::BIGINT AS null_id_count,
+        COUNT(*) FILTER (WHERE mi.patient_id = t2.patient_id
+                            AND mi.unique_id IS NULL
+                            AND mi.start_date = t2.start_date)::BIGINT AS null_id_date_count
     FROM dupcheck.type_2_unique_duplicate_encounters AS t2
     INNER JOIN dupcheck.medication_ingredient AS mi
-        ON t2.encounter_id = mi.encounter_id
+        ON t2.encounter_id = mi.encounter_id __PATIENT_JOIN_MI__
     GROUP BY
         t2.duplicate_group_id,
         t2.patient_id,
@@ -284,42 +340,20 @@ ingredient_rows AS (
     SELECT duplicate_group_id, patient_id, encounter_id, start_date FROM ingredient_rows
 )
 SELECT k.duplicate_group_id, k.patient_id, k.encounter_id, k.start_date,
-       COALESCE(u.total_count, 0)::BIGINT AS total_count,
-       COALESCE(u.date_matched_row_count, 0)::BIGINT AS date_matched_row_count,
+       (COALESCE(u.total_count, 0) + COALESCE(d.null_id_count, 0)
+           + COALESCE(i.null_id_count, 0))::BIGINT AS total_count,
+       (COALESCE(u.date_matched_row_count, 0) + COALESCE(d.null_id_date_count, 0)
+           + COALESCE(i.null_id_date_count, 0))::BIGINT AS date_matched_row_count,
        COALESCE(d.medication_drug_has_rows, false) AS medication_drug_has_rows,
-       COALESCE(i.medication_ingredient_has_rows, false) AS medication_ingredient_has_rows
+       COALESCE(i.medication_ingredient_has_rows, false) AS medication_ingredient_has_rows,
+       (COALESCE(d.raw_reference_count, 0) + COALESCE(i.raw_reference_count, 0))::BIGINT
+           AS raw_reference_count,
+       (COALESCE(d.raw_date_matched_count, 0) + COALESCE(i.raw_date_matched_count, 0))::BIGINT
+           AS raw_date_matched_count
 FROM medication_count_keys AS k
 LEFT JOIN unique_counts AS u USING (duplicate_group_id, patient_id, encounter_id, start_date)
 LEFT JOIN drug_rows AS d USING (duplicate_group_id, patient_id, encounter_id, start_date)
 LEFT JOIN ingredient_rows AS i USING (duplicate_group_id, patient_id, encounter_id, start_date);
-
-CHECKPOINT;
-
--- ------------------------------------------------------------
--- Type 3:
--- Same encounter_id linked to multiple different patient_id values.
--- ------------------------------------------------------------
-
--- Group by encounter_id and keep only those IDs that point to more than one
--- distinct patient.
-CREATE OR REPLACE TABLE dupcheck.type_3_duplicate_groups AS
-WITH grouped AS (
-    SELECT
-        encounter_id,
-        COUNT(*) AS duplicate_group_row_count,
-        COUNT(DISTINCT patient_id) AS duplicate_group_distinct_patient_id_count
-    FROM dupcheck.encounter
-    GROUP BY encounter_id
-    HAVING COUNT(DISTINCT patient_id) > 1
-)
-SELECT
-    ROW_NUMBER() OVER (
-        ORDER BY encounter_id
-    ) AS duplicate_group_id,
-    encounter_id,
-    duplicate_group_row_count,
-    duplicate_group_distinct_patient_id_count
-FROM grouped;
 
 CHECKPOINT;
 
@@ -369,7 +403,7 @@ SELECT
     ROUND(
         COALESCE(duplicate_row_count, 0)::DOUBLE
         * 100.0
-        / m.total_encounters::DOUBLE,
+        / NULLIF(m.total_encounters::DOUBLE, 0),
         6
     ) AS duplicate_row_pct_of_total_encounters
 FROM summary_base
@@ -382,3 +416,6 @@ CHECKPOINT;
 -- DuckDB's box/table format.
 SELECT *
 FROM dupcheck.summary_statistics;
+
+COPY (SELECT * FROM dupcheck.summary_statistics)
+TO '__SUMMARY_CSV__' (HEADER, DELIMITER ',');

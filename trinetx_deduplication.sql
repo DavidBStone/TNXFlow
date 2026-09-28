@@ -69,6 +69,57 @@ ELSE error('Duplicate-count four-column grain validation failed: __DUPLICATE_COU
 
 CHECKPOINT;
 
+-- >>> TYPE3 MAP START
+
+-- This phase is selected only when Type 3 reassignment has actual collisions.
+ATTACH '__DUPCHECK_DB__' AS dupsrc (READ_ONLY);
+ATTACH '__LAB_DUPLICATE_COUNT_DB__' AS labcounts (READ_ONLY);
+ATTACH '__PROCEDURE_DUPLICATE_COUNT_DB__' AS procedurecounts (READ_ONLY);
+ATTACH '__DIAGNOSIS_DUPLICATE_COUNT_DB__' AS diagnosiscounts (READ_ONLY);
+ATTACH '__VITALS_DUPLICATE_COUNT_DB__' AS vitalscounts (READ_ONLY);
+ATTACH '__MEDICATION_DUPLICATE_COUNT_DB__' AS medicationcounts (READ_ONLY);
+CREATE SCHEMA IF NOT EXISTS mapstage;
+
+CREATE TABLE mapstage.type_3_scores AS
+SELECT p.patient_id, p.encounter_id,
+       (COALESCE(l.raw_reference_count, 0) + COALESCE(pr.raw_reference_count, 0)
+        + COALESCE(d.raw_reference_count, 0) + COALESCE(v.raw_reference_count, 0)
+        + COALESCE(m.raw_reference_count, 0))::BIGINT AS raw_domain_row_count
+FROM dupsrc.dupcheck.type_3_unique_encounters AS p
+LEFT JOIN labcounts.duplicate_counts.type_3_lab_counts AS l USING (patient_id, encounter_id)
+LEFT JOIN procedurecounts.duplicate_counts.type_3_procedure_counts AS pr USING (patient_id, encounter_id)
+LEFT JOIN diagnosiscounts.duplicate_counts.type_3_diagnosis_counts AS d USING (patient_id, encounter_id)
+LEFT JOIN vitalscounts.duplicate_counts.type_3_vitals_counts AS v USING (patient_id, encounter_id)
+LEFT JOIN medicationcounts.duplicate_counts.type_3_medication_counts AS m USING (patient_id, encounter_id);
+
+-- Add one more underscore than any source ID already uses after the reserved
+-- prefix. This avoids source collisions without making every new ID as long as
+-- an unrelated long source value.
+CREATE TABLE mapstage.type_3_reassignment_map AS
+WITH ranked AS (
+    SELECT patient_id, encounter_id AS original_encounter_id,
+           ROW_NUMBER() OVER (
+               PARTITION BY encounter_id
+               ORDER BY raw_domain_row_count DESC, patient_id ASC
+           ) AS owner_rank
+    FROM mapstage.type_3_scores
+), namespace AS (
+    SELECT COALESCE(MAX(LENGTH(regexp_extract(
+        SUBSTR(encounter_id, LENGTH('__TNX_REKEY_') + 1), '^_*'))), 0)::BIGINT
+        AS max_namespace_underscores
+    FROM dupsrc.dupcheck.encounter
+    WHERE starts_with(encounter_id, '__TNX_REKEY_')
+), losers AS (
+    SELECT patient_id, original_encounter_id,
+           ROW_NUMBER() OVER (ORDER BY original_encounter_id, patient_id) AS reassignment_rank
+    FROM ranked WHERE owner_rank > 1
+)
+SELECT l.patient_id, l.original_encounter_id,
+       ('__TNX_REKEY_' || repeat('_', n.max_namespace_underscores + 1)
+        || CAST(l.reassignment_rank AS VARCHAR)) AS new_encounter_id
+FROM losers AS l CROSS JOIN namespace AS n;
+CHECKPOINT;
+
 -- >>> CONSOLIDATE START
 
 -- Reconstruct only the two combined date-level totals needed by classification
@@ -83,20 +134,37 @@ ATTACH '__VITALS_DUPLICATE_COUNT_DB__' AS vitalscounts (READ_ONLY);
 ATTACH '__MEDICATION_DUPLICATE_COUNT_DB__' AS medicationcounts (READ_ONLY);
 
 CREATE SCHEMA IF NOT EXISTS mapstage;
+CREATE TABLE IF NOT EXISTS mapstage.type_3_reassignment_map AS
+SELECT NULL::VARCHAR AS patient_id, NULL::VARCHAR AS original_encounter_id,
+       NULL::VARCHAR AS new_encounter_id WHERE false;
 CREATE TABLE mapstage.duplicate_encounter_date_totals AS
-SELECT t2.duplicate_group_id, t2.patient_id, t2.encounter_id, t2.start_date,
+SELECT t2.duplicate_group_id, t2.patient_id,
+       __T3_TOTAL_ID__ AS encounter_id, t2.start_date,
        (COALESCE(l.total_count, 0) + COALESCE(v.total_count, 0)
         + COALESCE(d.total_count, 0) + COALESCE(p.total_count, 0)
         + COALESCE(m.total_count, 0))::BIGINT AS total_count,
        (COALESCE(l.date_matched_row_count, 0) + COALESCE(v.date_matched_row_count, 0)
         + COALESCE(d.date_matched_row_count, 0) + COALESCE(p.date_matched_row_count, 0)
-        + COALESCE(m.date_matched_row_count, 0))::BIGINT AS date_matched_row_count
+        + COALESCE(m.date_matched_row_count, 0))::BIGINT AS date_matched_row_count,
+       (COALESCE(l.raw_reference_count, 0) + COALESCE(v.raw_reference_count, 0)
+        + COALESCE(d.raw_reference_count, 0) + COALESCE(p.raw_reference_count, 0)
+        + COALESCE(m.raw_reference_count, 0))::BIGINT AS raw_reference_count,
+       (COALESCE(l.raw_date_matched_count, 0) + COALESCE(v.raw_date_matched_count, 0)
+        + COALESCE(d.raw_date_matched_count, 0) + COALESCE(p.raw_date_matched_count, 0)
+        + COALESCE(m.raw_date_matched_count, 0))::BIGINT AS raw_date_matched_count,
+       COALESCE(l.lab_result_has_rows, false) AS lab_result_has_rows,
+       COALESCE(v.vitals_has_rows, false) AS vitals_has_rows,
+       COALESCE(d.diagnosis_has_rows, false) AS diagnosis_has_rows,
+       COALESCE(p.procedure_has_rows, false) AS procedure_has_rows,
+       COALESCE(m.medication_drug_has_rows, false) AS medication_drug_has_rows,
+       COALESCE(m.medication_ingredient_has_rows, false) AS medication_ingredient_has_rows
 FROM dupsrc.dupcheck.type_2_unique_duplicate_encounters AS t2
 LEFT JOIN labcounts.duplicate_counts.type_2_lab_counts AS l USING (duplicate_group_id, patient_id, encounter_id, start_date)
 LEFT JOIN vitalscounts.duplicate_counts.type_2_vitals_counts AS v USING (duplicate_group_id, patient_id, encounter_id, start_date)
 LEFT JOIN diagnosiscounts.duplicate_counts.type_2_diagnosis_counts AS d USING (duplicate_group_id, patient_id, encounter_id, start_date)
 LEFT JOIN procedurecounts.duplicate_counts.type_2_procedure_counts AS p USING (duplicate_group_id, patient_id, encounter_id, start_date)
-LEFT JOIN medicationcounts.duplicate_counts.type_2_medication_counts AS m USING (duplicate_group_id, patient_id, encounter_id, start_date);
+LEFT JOIN medicationcounts.duplicate_counts.type_2_medication_counts AS m USING (duplicate_group_id, patient_id, encounter_id, start_date)
+__T3_TOTAL_JOIN__;
 
 CHECKPOINT;
 
@@ -120,6 +188,18 @@ CREATE OR REPLACE TABLE dedup.deduplication_validation_metrics (
     metric VARCHAR,
     metric_value BIGINT
 );
+CREATE OR REPLACE TABLE dedup.type_3_reassignment_map AS
+SELECT * FROM stagedb.mapstage.type_3_reassignment_map;
+CREATE OR REPLACE MACRO dedup.encounter_eligible(derived_value, source_value) AS (
+    (__RULE07__ OR
+      CASE upper(trim(COALESCE(CAST(derived_value AS VARCHAR), '')))
+        WHEN 'T' THEN 'T' WHEN 'TRUE' THEN 'T' WHEN '1' THEN 'T'
+        WHEN 'F' THEN 'F' WHEN 'FALSE' THEN 'F' WHEN '0' THEN 'F'
+        WHEN 'U' THEN 'U' WHEN 'UNKNOWN' THEN 'U' ELSE NULL
+      END IS DISTINCT FROM 'T')
+    AND (__RULE08__ OR upper(trim(COALESCE(CAST(source_value AS VARCHAR), '')))
+         NOT IN ('NLP', 'EHR-NLP', 'HCO-NLP'))
+);
 
 -- ------------------------------------------------------------
 -- Setup:
@@ -133,8 +213,9 @@ SELECT 'Setup: materializing encounter_tmp' AS status_message;
 CREATE OR REPLACE TABLE dedup.encounter_tmp AS
 SELECT
     ROW_NUMBER() OVER () AS encounter_tmp_row_id,
-    *
-FROM read_parquet(getvariable('tnx_dir') || '/encounter.parquet');
+    __ENCOUNTER_SOURCE_COLUMNS__
+FROM read_parquet(getvariable('tnx_dir') || '/encounter.parquet') AS e
+__ENCOUNTER_TYPE3_JOIN__;
 
 -- CHECKPOINT asks DuckDB to flush work to disk so long runs are less dependent
 -- on keeping everything only in memory.
@@ -152,18 +233,20 @@ CREATE OR REPLACE TABLE dedup.type_1_ranked AS
 WITH patient_encounter_date_dupes AS (
     SELECT
         g.duplicate_group_id,
-        e.*
+        e.*,
+        dedup.encounter_eligible(e.derived_by_TriNetX, e.source_id) AS eligible
     FROM dedup.encounter_tmp AS e
+    __TYPE1_GROUP_JOIN__
     INNER JOIN dupsrc.dupcheck.type_1_duplicate_groups AS g
         ON e.patient_id = g.patient_id
-       AND e.encounter_id = g.encounter_id
+       AND __TYPE1_GROUP_ID__ = g.encounter_id
        AND e.start_date = g.start_date
 )
 SELECT
     *,
     ROW_NUMBER() OVER (
         PARTITION BY patient_id, encounter_id, start_date, type
-        ORDER BY encounter_tmp_row_id
+        ORDER BY eligible DESC, encounter_tmp_row_id
     ) AS same_type_row_number
 FROM patient_encounter_date_dupes;
 
@@ -174,7 +257,7 @@ SELECT
     * EXCLUDE (same_type_row_number),
     'same_type_dup'::VARCHAR AS remove_flag
 FROM dedup.type_1_ranked
-WHERE same_type_row_number > 1;
+WHERE same_type_row_number > 1 AND __TYPE1_RESOLVE__;
 
 -- After same-type repeats are removed, apply the encounter-type priority rule
 -- and flag lower-priority rows within each duplicate group.
@@ -204,6 +287,8 @@ scored AS (
 group_priority AS (
     SELECT
         duplicate_group_id,
+        BOOL_OR(eligible) AS has_eligible,
+        MIN(priority_rank) FILTER (WHERE eligible) AS eligible_priority_rank,
         MIN(priority_rank) AS survivor_priority_rank
     FROM scored
     GROUP BY duplicate_group_id
@@ -212,8 +297,9 @@ keep_distinct_flagged AS (
     SELECT
         s.*,
         CASE
-            WHEN gp.survivor_priority_rank < 999
-             AND s.priority_rank > gp.survivor_priority_rank
+            WHEN gp.has_eligible AND NOT s.eligible THEN 'remove'
+            WHEN COALESCE(gp.eligible_priority_rank, gp.survivor_priority_rank) < 999
+             AND s.priority_rank > COALESCE(gp.eligible_priority_rank, gp.survivor_priority_rank)
             THEN 'remove'
             ELSE NULL
         END AS remove_flag
@@ -223,7 +309,7 @@ keep_distinct_flagged AS (
 )
 SELECT *
 FROM keep_distinct_flagged
-WHERE remove_flag = 'remove';
+WHERE remove_flag = 'remove' AND __TYPE1_RESOLVE__;
 
 -- Save the before/after counts that Step 1 expects to satisfy.
 CREATE OR REPLACE TABLE dedup.step1_counts AS
@@ -298,11 +384,13 @@ CREATE TABLE stagedb.mapstage.duplicate_encounter_date_counts AS
 SELECT
     e.patient_id,
     e.encounter_id,
-    COUNT(DISTINCT e.start_date)::BIGINT AS surviving_start_date_count
+    (COUNT(DISTINCT e.start_date)
+      + MAX(CASE WHEN e.start_date IS NULL THEN 1 ELSE 0 END))::BIGINT
+      AS surviving_start_date_count
 FROM dedup.encounter_tmp AS e
 INNER JOIN (
     SELECT DISTINCT patient_id, encounter_id
-    FROM dupsrc.dupcheck.type_2_unique_duplicate_encounters
+    FROM stagedb.mapstage.duplicate_encounter_date_totals
 ) AS d
     ON e.patient_id = d.patient_id
    AND e.encounter_id = d.encounter_id
@@ -320,6 +408,7 @@ WITH encounter_counts AS (
     SELECT
         patient_id,
         encounter_id,
+        MAX(raw_reference_count)::BIGINT AS raw_reference_count,
         SUM(total_count)::BIGINT AS linked_row_count,
         SUM(date_matched_row_count)::BIGINT AS date_matched_row_count
     FROM stagedb.mapstage.duplicate_encounter_date_totals
@@ -331,6 +420,7 @@ SELECT
     c.patient_id,
     c.encounter_id,
     c.linked_row_count,
+    c.raw_reference_count,
     c.date_matched_row_count,
     COALESCE(d.surviving_start_date_count, 0)::BIGINT AS surviving_start_date_count,
     CASE
@@ -352,7 +442,8 @@ SELECT DISTINCT
     patient_id,
     encounter_id
 FROM stagedb.mapstage.duplicate_encounter_classification
-WHERE duplicate_bucket = 'unlinked';
+WHERE duplicate_bucket = 'unlinked' AND raw_reference_count = 0
+  AND __REMOVE_UNLINKED__;
 
 CREATE OR REPLACE TABLE dedup.step2_counts AS
 SELECT
@@ -403,13 +494,7 @@ CHECKPOINT;
 
 SELECT 'Step 3: building reassignment_losers and domain rewrite maps' AS status_message;
 
-ATTACH '__DUPCHECK_DB__' AS dupsrc (READ_ONLY);
 ATTACH '__STAGE_DB__' AS stagedb;
-ATTACH '__LAB_DUPLICATE_COUNT_DB__' AS labcounts (READ_ONLY);
-ATTACH '__PROCEDURE_DUPLICATE_COUNT_DB__' AS procedurecounts (READ_ONLY);
-ATTACH '__DIAGNOSIS_DUPLICATE_COUNT_DB__' AS diagnosiscounts (READ_ONLY);
-ATTACH '__VITALS_DUPLICATE_COUNT_DB__' AS vitalscounts (READ_ONLY);
-ATTACH '__MEDICATION_DUPLICATE_COUNT_DB__' AS medicationcounts (READ_ONLY);
 
 CREATE SCHEMA IF NOT EXISTS stagedb.mapstage;
 -- Prep leaves compact totals and classification in the stage database.
@@ -448,51 +533,40 @@ SELECT
     d.encounter_id,
     d.start_date,
     d.total_count,
-    COALESCE(l.lab_result_has_rows, false) AS lab_result_has_rows,
-    COALESCE(v.vitals_has_rows, false) AS vitals_has_rows,
-    COALESCE(dx.diagnosis_has_rows, false) AS diagnosis_has_rows,
-    COALESCE(px.procedure_has_rows, false) AS procedure_has_rows,
-    COALESCE(m.medication_drug_has_rows, false) AS medication_drug_has_rows,
-    COALESCE(m.medication_ingredient_has_rows, false) AS medication_ingredient_has_rows,
+    d.lab_result_has_rows,
+    d.vitals_has_rows,
+    d.diagnosis_has_rows,
+    d.procedure_has_rows,
+    d.medication_drug_has_rows,
+    d.medication_ingredient_has_rows,
+    COALESCE((
+        SELECT BOOL_OR(dedup.encounter_eligible(e.derived_by_TriNetX, e.source_id))
+        FROM dedup.encounter_tmp AS e
+        WHERE e.patient_id = d.patient_id
+          AND e.encounter_id = d.encounter_id
+          AND e.start_date = d.start_date
+    ), false) AS target_eligible,
     c.duplicate_bucket
 FROM stagedb.mapstage.duplicate_encounter_date_totals AS d
 INNER JOIN stagedb.mapstage.duplicate_encounter_classification AS c
     ON d.patient_id = c.patient_id
    AND d.encounter_id = c.encounter_id
-LEFT JOIN labcounts.duplicate_counts.type_2_lab_counts AS l
-    ON d.duplicate_group_id = l.duplicate_group_id
-   AND d.patient_id = l.patient_id
-   AND d.encounter_id = l.encounter_id
-   AND d.start_date = l.start_date
-LEFT JOIN vitalscounts.duplicate_counts.type_2_vitals_counts AS v
-    ON d.duplicate_group_id = v.duplicate_group_id
-   AND d.patient_id = v.patient_id
-   AND d.encounter_id = v.encounter_id
-   AND d.start_date = v.start_date
-LEFT JOIN diagnosiscounts.duplicate_counts.type_2_diagnosis_counts AS dx
-    ON d.duplicate_group_id = dx.duplicate_group_id
-   AND d.patient_id = dx.patient_id
-   AND d.encounter_id = dx.encounter_id
-   AND d.start_date = dx.start_date
-LEFT JOIN procedurecounts.duplicate_counts.type_2_procedure_counts AS px
-    ON d.duplicate_group_id = px.duplicate_group_id
-   AND d.patient_id = px.patient_id
-   AND d.encounter_id = px.encounter_id
-   AND d.start_date = px.start_date
-LEFT JOIN medicationcounts.duplicate_counts.type_2_medication_counts AS m
-    ON d.duplicate_group_id = m.duplicate_group_id
-   AND d.patient_id = m.patient_id
-   AND d.encounter_id = m.encounter_id
-   AND d.start_date = m.start_date
-WHERE c.duplicate_bucket IN ('reassign', 'reassign_dateonly')
+WHERE __TYPE2_REASSIGN__
+  AND c.duplicate_bucket IN ('reassign', 'reassign_dateonly')
   AND d.total_count > 0
-  AND d.date_matched_row_count > 0;
+  AND d.date_matched_row_count > 0
+  AND EXISTS (
+      SELECT 1 FROM dedup.encounter_tmp AS e
+      WHERE e.patient_id = d.patient_id AND e.encounter_id = d.encounter_id
+        AND e.start_date = d.start_date
+  );
 
 CREATE TABLE stagedb.mapstage.reassignment_survivors AS
 SELECT
     duplicate_group_id,
     arg_max(encounter_id, total_count) AS new_encounter_id
 FROM stagedb.mapstage.reassignment_candidates
+WHERE target_eligible
 GROUP BY duplicate_group_id;
 
 CREATE TABLE dedup.reassignment_losers AS
@@ -531,13 +605,61 @@ GROUP BY
     r.patient_id,
     r.old_encounter_id;
 
+-- Exact-date maps can leave off-date or null-date references on the source ID.
+-- Protect one eligible source row if the planned losing dates would otherwise
+-- remove every eligible row for that identity. This is decided before rewrites.
+CREATE TABLE dedup.protected_old_id_rows AS
+WITH residual AS (
+    SELECT r.patient_id, r.old_encounter_id,
+           MAX(t.raw_reference_count)
+             - SUM(t.raw_date_matched_count) AS residual_reference_count
+    FROM dedup.reassignment_losers AS r
+    JOIN stagedb.mapstage.reassignment_scope AS s
+      ON r.patient_id = s.patient_id AND r.old_encounter_id = s.old_encounter_id
+    JOIN stagedb.mapstage.duplicate_encounter_date_totals AS t
+      ON r.patient_id = t.patient_id AND r.old_encounter_id = t.encounter_id
+     AND r.start_date = t.start_date
+    WHERE s.reassignment_scope = 'reassign_dateonly'
+    GROUP BY r.patient_id, r.old_encounter_id
+), eligible_losers AS (
+    SELECT e.encounter_tmp_row_id, e.patient_id, e.encounter_id,
+           ROW_NUMBER() OVER (
+               PARTITION BY e.patient_id, e.encounter_id
+               ORDER BY e.encounter_tmp_row_id
+           ) AS protect_rank
+    FROM dedup.encounter_tmp AS e
+    JOIN residual AS x ON e.patient_id = x.patient_id
+                      AND e.encounter_id = x.old_encounter_id
+    JOIN dedup.reassignment_losers AS r
+      ON e.patient_id = r.patient_id AND e.encounter_id = r.old_encounter_id
+     AND e.start_date = r.start_date
+    WHERE x.residual_reference_count > 0
+      AND dedup.encounter_eligible(e.derived_by_TriNetX, e.source_id)
+      AND NOT EXISTS (
+          SELECT 1 FROM dedup.encounter_tmp AS other
+          WHERE other.patient_id = e.patient_id
+            AND other.encounter_id = e.encounter_id
+            AND dedup.encounter_eligible(other.derived_by_TriNetX, other.source_id)
+            AND NOT EXISTS (
+                SELECT 1 FROM dedup.reassignment_losers AS loss
+                WHERE loss.patient_id = other.patient_id
+                  AND loss.old_encounter_id = other.encounter_id
+                  AND loss.start_date = other.start_date
+            )
+      )
+)
+SELECT encounter_tmp_row_id FROM eligible_losers WHERE protect_rank = 1;
+
 CREATE TABLE dedup.encounter_swap AS
 SELECT e.*
 FROM dedup.encounter_tmp AS e
-ANTI JOIN dedup.reassignment_losers AS r
+LEFT JOIN dedup.reassignment_losers AS r
     ON e.patient_id = r.patient_id
    AND e.start_date = r.start_date
-   AND e.encounter_id = r.old_encounter_id;
+   AND e.encounter_id = r.old_encounter_id
+LEFT JOIN dedup.protected_old_id_rows AS protected
+    ON e.encounter_tmp_row_id = protected.encounter_tmp_row_id
+WHERE r.patient_id IS NULL OR protected.encounter_tmp_row_id IS NOT NULL;
 
 CREATE TABLE stagedb.mapstage.lab_result_rewrite_map AS
 SELECT DISTINCT
@@ -547,15 +669,13 @@ SELECT DISTINCT
     s.new_encounter_id,
     rs.reassignment_scope
 FROM stagedb.mapstage.reassignment_candidates AS c
-INNER JOIN labcounts.duplicate_counts.type_2_lab_counts AS e
-    USING (duplicate_group_id, patient_id, encounter_id, start_date)
 INNER JOIN stagedb.mapstage.reassignment_survivors AS s
     ON c.duplicate_group_id = s.duplicate_group_id
 INNER JOIN stagedb.mapstage.reassignment_scope AS rs
     ON c.patient_id = rs.patient_id
    AND c.encounter_id = rs.old_encounter_id
 WHERE c.encounter_id <> s.new_encounter_id
-  AND e.lab_result_has_rows;
+  AND c.lab_result_has_rows;
 
 CREATE TABLE stagedb.mapstage.medication_drug_rewrite_map AS
 SELECT DISTINCT
@@ -565,15 +685,13 @@ SELECT DISTINCT
     s.new_encounter_id,
     rs.reassignment_scope
 FROM stagedb.mapstage.reassignment_candidates AS c
-INNER JOIN medicationcounts.duplicate_counts.type_2_medication_counts AS e
-    USING (duplicate_group_id, patient_id, encounter_id, start_date)
 INNER JOIN stagedb.mapstage.reassignment_survivors AS s
     ON c.duplicate_group_id = s.duplicate_group_id
 INNER JOIN stagedb.mapstage.reassignment_scope AS rs
     ON c.patient_id = rs.patient_id
    AND c.encounter_id = rs.old_encounter_id
 WHERE c.encounter_id <> s.new_encounter_id
-  AND e.medication_drug_has_rows;
+  AND c.medication_drug_has_rows;
 
 CREATE TABLE stagedb.mapstage.medication_ingredient_rewrite_map AS
 SELECT DISTINCT
@@ -583,15 +701,13 @@ SELECT DISTINCT
     s.new_encounter_id,
     rs.reassignment_scope
 FROM stagedb.mapstage.reassignment_candidates AS c
-INNER JOIN medicationcounts.duplicate_counts.type_2_medication_counts AS e
-    USING (duplicate_group_id, patient_id, encounter_id, start_date)
 INNER JOIN stagedb.mapstage.reassignment_survivors AS s
     ON c.duplicate_group_id = s.duplicate_group_id
 INNER JOIN stagedb.mapstage.reassignment_scope AS rs
     ON c.patient_id = rs.patient_id
    AND c.encounter_id = rs.old_encounter_id
 WHERE c.encounter_id <> s.new_encounter_id
-  AND e.medication_ingredient_has_rows;
+  AND c.medication_ingredient_has_rows;
 
 CREATE TABLE stagedb.mapstage.vitals_rewrite_map AS
 SELECT DISTINCT
@@ -601,15 +717,13 @@ SELECT DISTINCT
     s.new_encounter_id,
     rs.reassignment_scope
 FROM stagedb.mapstage.reassignment_candidates AS c
-INNER JOIN vitalscounts.duplicate_counts.type_2_vitals_counts AS e
-    USING (duplicate_group_id, patient_id, encounter_id, start_date)
 INNER JOIN stagedb.mapstage.reassignment_survivors AS s
     ON c.duplicate_group_id = s.duplicate_group_id
 INNER JOIN stagedb.mapstage.reassignment_scope AS rs
     ON c.patient_id = rs.patient_id
    AND c.encounter_id = rs.old_encounter_id
 WHERE c.encounter_id <> s.new_encounter_id
-  AND e.vitals_has_rows;
+  AND c.vitals_has_rows;
 
 CREATE TABLE stagedb.mapstage.diagnosis_rewrite_map AS
 SELECT DISTINCT
@@ -619,15 +733,13 @@ SELECT DISTINCT
     s.new_encounter_id,
     rs.reassignment_scope
 FROM stagedb.mapstage.reassignment_candidates AS c
-INNER JOIN diagnosiscounts.duplicate_counts.type_2_diagnosis_counts AS e
-    USING (duplicate_group_id, patient_id, encounter_id, start_date)
 INNER JOIN stagedb.mapstage.reassignment_survivors AS s
     ON c.duplicate_group_id = s.duplicate_group_id
 INNER JOIN stagedb.mapstage.reassignment_scope AS rs
     ON c.patient_id = rs.patient_id
    AND c.encounter_id = rs.old_encounter_id
 WHERE c.encounter_id <> s.new_encounter_id
-  AND e.diagnosis_has_rows;
+  AND c.diagnosis_has_rows;
 
 CREATE TABLE stagedb.mapstage.procedure_rewrite_map AS
 SELECT DISTINCT
@@ -637,21 +749,20 @@ SELECT DISTINCT
     s.new_encounter_id,
     rs.reassignment_scope
 FROM stagedb.mapstage.reassignment_candidates AS c
-INNER JOIN procedurecounts.duplicate_counts.type_2_procedure_counts AS e
-    USING (duplicate_group_id, patient_id, encounter_id, start_date)
 INNER JOIN stagedb.mapstage.reassignment_survivors AS s
     ON c.duplicate_group_id = s.duplicate_group_id
 INNER JOIN stagedb.mapstage.reassignment_scope AS rs
     ON c.patient_id = rs.patient_id
    AND c.encounter_id = rs.old_encounter_id
 WHERE c.encounter_id <> s.new_encounter_id
-  AND e.procedure_has_rows;
+  AND c.procedure_has_rows;
 
 -- Step 4 candidates are linked Type 2 encounters classified as redate. The
 -- original encounter start_date is retained so the correct encounter row can be
 -- updated later.
 CREATE TABLE stagedb.mapstage.redate_candidates AS
 SELECT DISTINCT
+    e.encounter_tmp_row_id,
     d.patient_id,
     d.encounter_id,
     d.start_date AS original_start_date,
@@ -664,11 +775,12 @@ INNER JOIN dedup.encounter_swap AS e
     ON d.patient_id = e.patient_id
    AND d.encounter_id = e.encounter_id
    AND d.start_date = e.start_date
-WHERE c.duplicate_bucket = 'redate'
+WHERE __TYPE2_REDATE__ AND c.duplicate_bucket = 'redate'
   AND d.total_count > 0
   AND d.date_matched_row_count = 0;
 
 CREATE TABLE dedup.domain_redate_extrema (
+    encounter_tmp_row_id BIGINT,
     patient_id VARCHAR,
     encounter_id VARCHAR,
     original_start_date VARCHAR,
@@ -687,6 +799,9 @@ SELECT
             ON e.patient_id = r.patient_id
            AND e.start_date = r.start_date
            AND e.encounter_id = r.old_encounter_id
+        LEFT JOIN dedup.protected_old_id_rows AS protected
+            ON e.encounter_tmp_row_id = protected.encounter_tmp_row_id
+        WHERE protected.encounter_tmp_row_id IS NULL
     )::BIGINT AS reassignment_loser_row_removal_count;
 
 CHECKPOINT;
@@ -722,7 +837,7 @@ CREATE TABLE domainswap.__DOMAIN_DEDUP__ AS
 SELECT d.* REPLACE (
     COALESCE(all_rows.new_encounter_id, date_only.new_encounter_id, d.encounter_id) AS encounter_id
 )
-FROM read_parquet(getvariable('tnx_dir') || '/__DOMAIN_PARQUET__') AS d
+FROM __DOMAIN_SOURCE__ AS d
 LEFT JOIN mapsrc.mapstage.__DOMAIN_MAP__ AS all_rows
     ON d.patient_id = all_rows.patient_id
    AND d.encounter_id = all_rows.old_encounter_id
@@ -735,6 +850,7 @@ LEFT JOIN mapsrc.mapstage.__DOMAIN_MAP__ AS date_only
 
 CREATE TABLE domainswap.domain_redate_extrema AS
 SELECT
+    r.encounter_tmp_row_id,
     r.patient_id,
     r.encounter_id,
     r.original_start_date,
@@ -747,6 +863,7 @@ INNER JOIN mapsrc.mapstage.redate_candidates AS r
    AND d.encounter_id = r.encounter_id
 WHERE d.__DOMAIN_DATE_COL__ IS NOT NULL
 GROUP BY
+    r.encounter_tmp_row_id,
     r.patient_id,
     r.encounter_id,
     r.original_start_date;
@@ -776,7 +893,8 @@ DELETE FROM dedup.domain_redate_extrema
 WHERE domain_name = '__DOMAIN_NAME__';
 
 INSERT INTO dedup.domain_redate_extrema
-SELECT patient_id, encounter_id, original_start_date, domain_name, min_event_date, max_event_date
+SELECT encounter_tmp_row_id, patient_id, encounter_id, original_start_date,
+       domain_name, min_event_date, max_event_date
 FROM domainsrc.domainswap.domain_redate_extrema;
 
 CHECKPOINT;
@@ -798,9 +916,9 @@ WITH old_id_total_linked AS (
     SELECT
         d.patient_id,
         d.encounter_id AS old_encounter_id,
-        -- total_count is repeated across duplicate-date rows for the same old
+        -- raw_reference_count is repeated across duplicate-date rows for the same old
         -- encounter ID, so use MAX rather than summing it.
-        MAX(d.total_count)::BIGINT AS total_linked_count
+        MAX(d.raw_reference_count)::BIGINT AS total_linked_count
     FROM stagedb.mapstage.duplicate_encounter_date_totals AS d
     INNER JOIN stagedb.mapstage.reassignment_scope AS s
         ON d.patient_id = s.patient_id
@@ -814,7 +932,7 @@ old_id_rewritten AS (
     SELECT
         r.patient_id,
         r.old_encounter_id,
-        SUM(d.date_matched_row_count)::BIGINT AS rewritten_count
+        SUM(d.raw_date_matched_count)::BIGINT AS rewritten_count
     FROM dedup.reassignment_losers AS r
     INNER JOIN stagedb.mapstage.duplicate_encounter_date_totals AS d
         ON r.patient_id = d.patient_id
@@ -831,7 +949,13 @@ FROM old_id_total_linked AS t
 INNER JOIN old_id_rewritten AS rw
     ON t.patient_id = rw.patient_id
    AND t.old_encounter_id = rw.old_encounter_id
-WHERE rw.rewritten_count >= t.total_linked_count;
+WHERE rw.rewritten_count >= t.total_linked_count
+  AND __REMOVE_UNLINKED__
+  AND NOT EXISTS (
+      SELECT 1 FROM dedup.reassignment_losers AS incoming
+      WHERE incoming.patient_id = t.patient_id
+        AND incoming.new_encounter_id = t.old_encounter_id
+  );
 
 CREATE OR REPLACE TABLE dedup.dateonly_cleanup_counts AS
 SELECT
@@ -887,6 +1011,7 @@ SELECT 'Step 4: building and applying redated_encounters' AS status_message;
 
 CREATE OR REPLACE TABLE dedup.redated_encounters AS
 SELECT
+    c.encounter_tmp_row_id,
     c.patient_id,
     c.encounter_id,
     c.original_start_date,
@@ -895,12 +1020,14 @@ SELECT
     MAX(e.max_event_date) AS corrected_end_date
 FROM stagedb.mapstage.redate_candidates AS c
 INNER JOIN dedup.domain_redate_extrema AS e
-    ON c.patient_id = e.patient_id
+    ON c.encounter_tmp_row_id = e.encounter_tmp_row_id
+   AND c.patient_id = e.patient_id
    AND c.encounter_id = e.encounter_id
    AND c.original_start_date = e.original_start_date
 WHERE e.min_event_date IS NOT NULL
   AND e.max_event_date IS NOT NULL
 GROUP BY
+    c.encounter_tmp_row_id,
     c.patient_id,
     c.encounter_id,
     c.original_start_date,
@@ -918,9 +1045,7 @@ SELECT e.* REPLACE (
 )
 FROM dedup.encounter_swap AS e
 LEFT JOIN dedup.redated_encounters AS r
-    ON e.patient_id = r.patient_id
-   AND e.encounter_id = r.encounter_id
-   AND e.start_date = r.original_start_date;
+    ON e.encounter_tmp_row_id = r.encounter_tmp_row_id;
 
 SELECT CASE
     WHEN (SELECT COUNT(*) FROM dedup.encounter_after_redate)

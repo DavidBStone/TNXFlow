@@ -16,6 +16,7 @@ from ..common import (
 MARKERS = {
     "common_end": "-- >>> COMMON END",
     "duplicate_counts_start": "-- >>> DUPLICATE COUNTS START",
+    "type3_map_start": "-- >>> TYPE3 MAP START",
     "consolidate_start": "-- >>> CONSOLIDATE START",
     "prep_start": "-- >>> PREP START",
     "map_start": "-- >>> MAP START",
@@ -67,33 +68,184 @@ DUPLICATE_COUNT_DEFINITIONS = {
     "lab": (
         "type_2_lab_counts",
         "['duplicate_group_id', 'patient_id', 'encounter_id', 'start_date', "
-        "'total_count', 'date_matched_row_count', 'lab_result_has_rows']",
+        "'total_count', 'date_matched_row_count', 'lab_result_has_rows', "
+        "'raw_reference_count', 'raw_date_matched_count']",
     ),
     "procedure": (
         "type_2_procedure_counts",
         "['duplicate_group_id', 'patient_id', 'encounter_id', 'start_date', "
-        "'total_count', 'date_matched_row_count', 'procedure_has_rows']",
+        "'total_count', 'date_matched_row_count', 'procedure_has_rows', "
+        "'raw_reference_count', 'raw_date_matched_count']",
     ),
     "diagnosis": (
         "type_2_diagnosis_counts",
         "['duplicate_group_id', 'patient_id', 'encounter_id', 'start_date', "
-        "'total_count', 'date_matched_row_count', 'diagnosis_has_rows']",
+        "'total_count', 'date_matched_row_count', 'diagnosis_has_rows', "
+        "'raw_reference_count', 'raw_date_matched_count']",
     ),
     "vitals": (
         "type_2_vitals_counts",
         "['duplicate_group_id', 'patient_id', 'encounter_id', 'start_date', "
-        "'total_count', 'date_matched_row_count', 'vitals_has_rows']",
+        "'total_count', 'date_matched_row_count', 'vitals_has_rows', "
+        "'raw_reference_count', 'raw_date_matched_count']",
     ),
     "medication": (
         "type_2_medication_counts",
         "['duplicate_group_id', 'patient_id', 'encounter_id', 'start_date', "
         "'total_count', 'date_matched_row_count', 'medication_drug_has_rows', "
-        "'medication_ingredient_has_rows']",
+        "'medication_ingredient_has_rows', 'raw_reference_count', "
+        "'raw_date_matched_count']",
     ),
 }
 
+
+def _shared_count_sql(name: str, count_type_2: bool) -> str:
+    """One clinical-source pass per domain for Type 2 and Type 3 candidates."""
+    sources = {
+        "lab": ("lab_result", "date", "lab_result_has_rows"),
+        "procedure": ("procedure", "date", "procedure_has_rows"),
+        "diagnosis": ("diagnosis", "date", "diagnosis_has_rows"),
+        "vitals": ("vitals_signs", "date", "vitals_has_rows"),
+        "medication": ("", "start_date", ""),
+    }
+    source, date_col, presence = sources[name]
+    table = DUPLICATE_COUNT_DEFINITIONS[name][0]
+    columns = DUPLICATE_COUNT_DEFINITIONS[name][1]
+    keys = "SELECT DISTINCT patient_id, encounter_id FROM dupsrc.dupcheck.type_3_unique_encounters"
+    if count_type_2:
+        keys += "\nUNION\nSELECT DISTINCT patient_id, encounter_id FROM dupsrc.dupcheck.type_2_unique_duplicate_encounters"
+    header = f"""
+ATTACH '__DUPCHECK_DB__' AS dupsrc (READ_ONLY);
+CREATE SCHEMA IF NOT EXISTS duplicate_counts;
+CREATE TEMP TABLE candidate_keys AS {keys};
+"""
+    if name != "medication":
+        events = f"""
+CREATE TEMP TABLE candidate_events AS
+SELECT d.patient_id, d.encounter_id, d.{date_col} AS event_date,
+       COUNT(*)::BIGINT AS raw_count
+FROM read_parquet(getvariable('tnx_dir') || '/{source}.parquet') AS d
+JOIN candidate_keys AS k ON d.patient_id = k.patient_id
+                        AND d.encounter_id = k.encounter_id
+GROUP BY d.patient_id, d.encounter_id, d.{date_col};
+"""
+        count_sql = f"""
+CREATE TABLE duplicate_counts.{table} AS
+SELECT t.duplicate_group_id, t.patient_id, t.encounter_id, t.start_date,
+       SUM(e.raw_count)::BIGINT AS total_count,
+       COALESCE(SUM(e.raw_count) FILTER (WHERE e.event_date = t.start_date), 0)::BIGINT
+           AS date_matched_row_count,
+       true AS {presence}
+FROM dupsrc.dupcheck.type_2_unique_duplicate_encounters AS t
+JOIN candidate_events AS e ON t.patient_id = e.patient_id
+                          AND t.encounter_id = e.encounter_id
+GROUP BY t.duplicate_group_id, t.patient_id, t.encounter_id, t.start_date;
+"""
+    else:
+        events = """
+CREATE TEMP TABLE candidate_events AS
+SELECT d.patient_id, d.encounter_id, d.start_date AS event_date,
+       d.unique_id, 'drug'::VARCHAR AS source_name, COUNT(*)::BIGINT AS raw_count
+FROM read_parquet(getvariable('tnx_dir') || '/medication_drug.parquet') AS d
+JOIN candidate_keys AS k ON d.patient_id = k.patient_id
+                        AND d.encounter_id = k.encounter_id
+GROUP BY d.patient_id, d.encounter_id, d.start_date, d.unique_id
+UNION ALL
+SELECT d.patient_id, d.encounter_id, d.start_date AS event_date,
+       d.unique_id, 'ingredient'::VARCHAR AS source_name, COUNT(*)::BIGINT AS raw_count
+FROM read_parquet(getvariable('tnx_dir') || '/medication_ingredient.parquet') AS d
+JOIN candidate_keys AS k ON d.patient_id = k.patient_id
+                        AND d.encounter_id = k.encounter_id
+GROUP BY d.patient_id, d.encounter_id, d.start_date, d.unique_id;
+"""
+        count_sql = f"""
+CREATE TEMP TABLE unique_medication_events AS
+SELECT DISTINCT patient_id, encounter_id, event_date, unique_id
+FROM candidate_events WHERE unique_id IS NOT NULL;
+CREATE TABLE duplicate_counts.{table} AS
+WITH raw AS (
+    SELECT t.duplicate_group_id, t.patient_id, t.encounter_id, t.start_date,
+           SUM(e.raw_count)::BIGINT AS raw_reference_count,
+           COALESCE(SUM(e.raw_count) FILTER (WHERE e.event_date = t.start_date), 0)::BIGINT
+             AS raw_date_matched_count,
+           COALESCE(SUM(e.raw_count) FILTER (WHERE e.unique_id IS NULL), 0)::BIGINT
+             AS null_score,
+           COALESCE(SUM(e.raw_count) FILTER (WHERE e.unique_id IS NULL
+                         AND e.event_date = t.start_date), 0)::BIGINT AS null_date_score,
+           BOOL_OR(e.source_name = 'drug') AS medication_drug_has_rows,
+           BOOL_OR(e.source_name = 'ingredient') AS medication_ingredient_has_rows
+    FROM dupsrc.dupcheck.type_2_unique_duplicate_encounters AS t
+    JOIN candidate_events AS e ON t.patient_id = e.patient_id
+                              AND t.encounter_id = e.encounter_id
+    GROUP BY t.duplicate_group_id, t.patient_id, t.encounter_id, t.start_date
+), nonnull AS (
+    SELECT t.duplicate_group_id, t.patient_id, t.encounter_id, t.start_date,
+           COUNT(*)::BIGINT AS unique_score,
+           COUNT(*) FILTER (WHERE e.event_date = t.start_date)::BIGINT AS unique_date_score
+    FROM dupsrc.dupcheck.type_2_unique_duplicate_encounters AS t
+    JOIN unique_medication_events AS e ON t.patient_id = e.patient_id
+                                     AND t.encounter_id = e.encounter_id
+    GROUP BY t.duplicate_group_id, t.patient_id, t.encounter_id, t.start_date
+)
+SELECT r.duplicate_group_id, r.patient_id, r.encounter_id, r.start_date,
+       (r.null_score + COALESCE(n.unique_score, 0))::BIGINT AS total_count,
+       (r.null_date_score + COALESCE(n.unique_date_score, 0))::BIGINT
+           AS date_matched_row_count,
+       r.medication_drug_has_rows, r.medication_ingredient_has_rows,
+       r.raw_reference_count, r.raw_date_matched_count
+FROM raw AS r
+LEFT JOIN nonnull AS n USING (duplicate_group_id, patient_id, encounter_id, start_date);
+"""
+    if name != "medication":
+        count_sql = count_sql.replace(
+            f"true AS {presence}",
+            f"true AS {presence}, SUM(e.raw_count)::BIGINT AS raw_reference_count, "
+            "COALESCE(SUM(e.raw_count) FILTER (WHERE e.event_date = t.start_date), 0)::BIGINT "
+            "AS raw_date_matched_count",
+        )
+    if not count_type_2:
+        # Preserve the table shape for the existing worker contract without
+        # evaluating any Type 2 candidate rows.
+        count_sql = f"""
+CREATE TABLE duplicate_counts.{table} AS
+SELECT NULL::BIGINT AS duplicate_group_id, NULL::VARCHAR AS patient_id,
+       NULL::VARCHAR AS encounter_id, NULL::VARCHAR AS start_date,
+       NULL::BIGINT AS total_count, NULL::BIGINT AS date_matched_row_count,
+       {('NULL::BOOLEAN AS medication_drug_has_rows, NULL::BOOLEAN AS medication_ingredient_has_rows' if name == 'medication' else f'NULL::BOOLEAN AS {presence}')},
+       NULL::BIGINT AS raw_reference_count, NULL::BIGINT AS raw_date_matched_count
+WHERE false;
+"""
+    return header + events + count_sql + f"""
+CREATE TABLE duplicate_counts.type_3_{name}_counts AS
+SELECT p.patient_id, p.encounter_id,
+       COALESCE(SUM(e.raw_count), 0)::BIGINT AS raw_reference_count
+FROM dupsrc.dupcheck.type_3_unique_encounters AS p
+LEFT JOIN candidate_events AS e ON p.patient_id = e.patient_id
+                                AND p.encounter_id = e.encounter_id
+GROUP BY p.patient_id, p.encounter_id;
+SELECT CASE WHEN (
+    SELECT list(column_name ORDER BY column_index)
+    FROM duckdb_columns()
+    WHERE database_name = current_database()
+      AND schema_name = 'duplicate_counts'
+      AND table_name = '{table}'
+) = {columns}
+THEN 'Duplicate-count columns validated'
+ELSE error('Duplicate-count column validation failed: {name}') END;
+SELECT CASE WHEN (SELECT COUNT(*) FROM duplicate_counts.{table}) = (
+    SELECT COUNT(*) FROM (
+        SELECT duplicate_group_id, patient_id, encounter_id, start_date
+        FROM duplicate_counts.{table} GROUP BY ALL
+    )
+)
+THEN 'Duplicate-count grain validated'
+ELSE error('Duplicate-count grain validation failed: {name}') END;
+CHECKPOINT;
+"""
+
 PHASES = (
     "duplicate_counts",
+    "type3_map",
     "consolidate",
     "prep",
     "map",
@@ -121,6 +273,7 @@ class Settings:
     diagnosis_count_db: str
     vitals_count_db: str
     medication_count_db: str
+    execution_plan: dict | None = None
 
 
 def _select_phase(text: str, phase: str) -> str:
@@ -130,7 +283,10 @@ def _select_phase(text: str, phase: str) -> str:
     ]
     phases = {
         "duplicate_counts": text[
-            positions["duplicate_counts_start"] : positions["consolidate_start"]
+            positions["duplicate_counts_start"] : positions["type3_map_start"]
+        ],
+        "type3_map": text[
+            positions["type3_map_start"] : positions["consolidate_start"]
         ],
         "consolidate": text[
             positions["consolidate_start"] : positions["prep_start"]
@@ -150,6 +306,76 @@ def _select_phase(text: str, phase: str) -> str:
     return common + "\n\n" + phases[phase]
 
 
+def _common(template: str) -> str:
+    marker = MARKERS["common_end"]
+    return template[:template.index(marker) + len(marker)] + "\n"
+
+
+def _empty_consolidate() -> str:
+    return """
+CREATE SCHEMA IF NOT EXISTS mapstage;
+CREATE TABLE IF NOT EXISTS mapstage.type_3_reassignment_map AS
+SELECT NULL::VARCHAR AS patient_id, NULL::VARCHAR AS original_encounter_id,
+       NULL::VARCHAR AS new_encounter_id WHERE false;
+CREATE TABLE mapstage.duplicate_encounter_date_totals AS
+SELECT NULL::BIGINT AS duplicate_group_id, NULL::VARCHAR AS patient_id,
+       NULL::VARCHAR AS encounter_id, NULL::VARCHAR AS start_date,
+       0::BIGINT AS total_count, 0::BIGINT AS date_matched_row_count,
+       0::BIGINT AS raw_reference_count, 0::BIGINT AS raw_date_matched_count,
+       false AS lab_result_has_rows, false AS vitals_has_rows,
+       false AS diagnosis_has_rows, false AS procedure_has_rows,
+       false AS medication_drug_has_rows, false AS medication_ingredient_has_rows
+WHERE false;
+CHECKPOINT;
+"""
+
+
+def _bypass_sql(phase: str) -> str:
+    if phase == "prep":
+        return """
+DROP SCHEMA IF EXISTS dedup CASCADE;
+CREATE SCHEMA dedup;
+CREATE TABLE dedup.deduplication_validation_metrics (
+    step VARCHAR, metric VARCHAR, metric_value BIGINT);
+INSERT INTO dedup.deduplication_validation_metrics VALUES
+    ('final', 'total_encounter_rows_removed', 0),
+    ('final', 'total_encounter_rows_changed', 0);
+CREATE TABLE dedup.encounter_dedup AS
+SELECT ROW_NUMBER() OVER () AS encounter_tmp_row_id, e.*
+FROM read_parquet(getvariable('tnx_dir') || '/encounter.parquet') AS e;
+CREATE TABLE dedup.domain_redate_extrema AS
+SELECT NULL::BIGINT AS encounter_tmp_row_id, NULL::VARCHAR AS patient_id,
+       NULL::VARCHAR AS encounter_id, NULL::VARCHAR AS original_start_date,
+       NULL::VARCHAR AS domain_name, NULL::VARCHAR AS min_event_date,
+       NULL::VARCHAR AS max_event_date WHERE false;
+CHECKPOINT;
+"""
+    if phase == "domain":
+        return """
+CREATE SCHEMA IF NOT EXISTS domainswap;
+CREATE TABLE domainswap.__DOMAIN_DEDUP__ AS
+SELECT * FROM read_parquet(getvariable('tnx_dir') || '/__DOMAIN_PARQUET__');
+CREATE TABLE domainswap.domain_redate_extrema AS
+SELECT NULL::BIGINT AS encounter_tmp_row_id, NULL::VARCHAR AS patient_id,
+       NULL::VARCHAR AS encounter_id, NULL::VARCHAR AS original_start_date,
+       NULL::VARCHAR AS domain_name, NULL::VARCHAR AS min_event_date,
+       NULL::VARCHAR AS max_event_date WHERE false;
+CHECKPOINT;
+"""
+    if phase == "finalize":
+        return "CHECKPOINT;\n"
+    raise RendererError(f"Unsupported bypass phase: {phase}")
+
+
+def _empty_redate_extrema() -> str:
+    return """CREATE TABLE domainswap.domain_redate_extrema AS
+SELECT NULL::BIGINT AS encounter_tmp_row_id, NULL::VARCHAR AS patient_id,
+       NULL::VARCHAR AS encounter_id, NULL::VARCHAR AS original_start_date,
+       NULL::VARCHAR AS domain_name, NULL::VARCHAR AS min_event_date,
+       NULL::VARCHAR AS max_event_date WHERE false;
+\n"""
+
+
 def render_sql(template: str, settings: Settings) -> str:
     if settings.domain not in DOMAINS:
         raise RendererError(
@@ -161,7 +387,180 @@ def render_sql(template: str, settings: Settings) -> str:
             f"{settings.duplicate_count_domain}"
         )
 
+    plan = settings.execution_plan or {}
     text = _select_phase(template, settings.phase)
+    if plan.get("bypass") and settings.phase in ("prep", "domain", "finalize"):
+        text = _common(template) + _bypass_sql(settings.phase)
+    elif settings.phase == "consolidate" and not plan.get("type_2_counts", True):
+        text = _common(template) + _empty_consolidate()
+    if settings.phase == "consolidate" and plan.get("type_2_counts", True):
+        if plan.get("type_3_reassign"):
+            text = text.replace("__T3_TOTAL_ID__", "COALESCE(t3.new_encounter_id, t2.encounter_id)")
+            text = text.replace(
+                "__T3_TOTAL_JOIN__",
+                "LEFT JOIN mapstage.type_3_reassignment_map AS t3 "
+                "ON t2.patient_id = t3.patient_id "
+                "AND t2.encounter_id = t3.original_encounter_id",
+            )
+        else:
+            text = text.replace("__T3_TOTAL_ID__", "t2.encounter_id")
+            text = text.replace("__T3_TOTAL_JOIN__", "")
+    if (settings.phase == "duplicate_counts" and settings.execution_plan
+            and settings.execution_plan["type_3_counts"]):
+        common = text[:text.index(MARKERS["common_end"]) + len(MARKERS["common_end"])]
+        text = common + "\n" + _shared_count_sql(
+            settings.duplicate_count_domain, settings.execution_plan["type_2_counts"]
+        )
+    if settings.phase == "prep" and not plan.get("bypass"):
+        if plan.get("type_3_reassign"):
+            text = text.replace(
+                "__ENCOUNTER_SOURCE_COLUMNS__",
+                "e.* REPLACE (COALESCE(t3.new_encounter_id, e.encounter_id) AS encounter_id)",
+            ).replace(
+                "__ENCOUNTER_TYPE3_JOIN__",
+                "LEFT JOIN stagedb.mapstage.type_3_reassignment_map AS t3 "
+                "ON e.patient_id = t3.patient_id AND e.encounter_id = t3.original_encounter_id",
+            ).replace(
+                "__TYPE1_GROUP_JOIN__",
+                "LEFT JOIN stagedb.mapstage.type_3_reassignment_map AS t3 "
+                "ON e.patient_id = t3.patient_id "
+                "AND e.encounter_id = t3.new_encounter_id",
+            ).replace("__TYPE1_GROUP_ID__", "COALESCE(t3.original_encounter_id, e.encounter_id)")
+        else:
+            text = text.replace("__ENCOUNTER_SOURCE_COLUMNS__", "e.*")
+            text = text.replace("__ENCOUNTER_TYPE3_JOIN__", "")
+            text = text.replace("__TYPE1_GROUP_JOIN__", "")
+            text = text.replace("__TYPE1_GROUP_ID__", "e.encounter_id")
+        if not plan.get("type_1_resolve", True):
+            start = text.index("SELECT 'Step 1: removing")
+            end = text.index("-- ------------------------------------------------------------\n-- Step 2:", start)
+            text = text[:start] + (
+                "INSERT INTO dedup.deduplication_validation_metrics VALUES "
+                "('step_1', 'step_1_encounter_rows_removed', 0);\n"
+                "CHECKPOINT;\n\n"
+            ) + text[end:]
+        priority = plan.get("type_1_priority") or (
+            "IMP", "NONAC", "SS", "OBSENC", "EMER", "AMB", "HH", "VR", "PRENC"
+        )
+        old_ranking = """CASE type
+            WHEN 'IMP' THEN 1
+            WHEN 'NONAC' THEN 2
+            WHEN 'SS' THEN 3
+            WHEN 'OBSENC' THEN 4
+            WHEN 'EMER' THEN 5
+            WHEN 'AMB' THEN 6
+            WHEN 'HH' THEN 7
+            WHEN 'VR' THEN 8
+            WHEN 'PRENC' THEN 9
+            ELSE 999
+        END"""
+        new_ranking = "CASE type\n" + "\n".join(
+            f"            WHEN '{value}' THEN {index}"
+            for index, value in enumerate(priority, 1)
+        ) + "\n            ELSE 999\n        END"
+        if plan.get("type_1_resolve", True):
+            if text.count(old_ranking) != 1:
+                raise RendererError("Type 1 priority template changed unexpectedly")
+            text = text.replace(old_ranking, new_ranking)
+        eligibility = plan.get("encounter_eligibility", {})
+        text = text.replace("__RULE07__", str(bool(eligibility.get("include_trinetx_derived_clinical_events", True))).lower())
+        text = text.replace("__RULE08__", str(bool(eligibility.get("include_nlp_clinical_events", True))).lower())
+        text = text.replace("__TYPE1_RESOLVE__", str(bool(plan.get("type_1_resolve", True))).lower())
+        text = text.replace("__REMOVE_UNLINKED__", str(bool(plan.get("remove_unlinked", True))).lower())
+        if not plan.get("type_2_counts", True):
+            start = text.index("SELECT 'Step 2: removing")
+            text = text[:start] + """
+ALTER TABLE dedup.encounter_tmp RENAME TO encounter_dedup;
+CREATE TABLE dedup.domain_redate_extrema AS
+SELECT NULL::BIGINT AS encounter_tmp_row_id, NULL::VARCHAR AS patient_id,
+       NULL::VARCHAR AS encounter_id, NULL::VARCHAR AS original_start_date,
+       NULL::VARCHAR AS domain_name, NULL::VARCHAR AS min_event_date,
+       NULL::VARCHAR AS max_event_date WHERE false;
+CREATE TABLE dedup.duplicate_encounter_classification AS
+SELECT NULL::VARCHAR AS patient_id, NULL::VARCHAR AS encounter_id,
+       NULL::BIGINT AS linked_row_count, NULL::BIGINT AS raw_reference_count,
+       NULL::BIGINT AS date_matched_row_count,
+       NULL::BIGINT AS surviving_start_date_count,
+       NULL::VARCHAR AS duplicate_bucket WHERE false;
+INSERT INTO dedup.deduplication_validation_metrics VALUES
+    ('step_2', 'step_2_encounter_rows_removed', 0),
+    ('step_3', 'step_3_encounter_rows_removed', 0),
+    ('step_4', 'step_4_encounter_rows_redated', 0);
+INSERT INTO dedup.deduplication_validation_metrics
+SELECT 'final', 'total_encounter_rows_removed',
+       COALESCE(SUM(metric_value), 0)::BIGINT
+FROM dedup.deduplication_validation_metrics
+WHERE metric LIKE '%encounter_rows_removed';
+INSERT INTO dedup.deduplication_validation_metrics VALUES
+    ('final', 'total_encounter_rows_changed', 0);
+CHECKPOINT;
+"""
+    if settings.phase == "map":
+        text = text.replace("__TYPE2_REASSIGN__", str(bool(plan.get("type_2_reassign", True))).lower())
+        text = text.replace("__TYPE2_REDATE__", str(bool(plan.get("type_2_redate", True))).lower())
+        if not plan.get("type_2_reassign", True):
+            start = text.index("CREATE TABLE dedup.encounter_swap AS")
+            end = text.index("CREATE TABLE stagedb.mapstage.lab_result_rewrite_map AS", start)
+            text = text[:start] + """
+ALTER TABLE dedup.encounter_tmp RENAME TO encounter_swap;
+CREATE VIEW dedup.encounter_tmp AS SELECT * FROM dedup.encounter_swap;
+\n""" + text[end:]
+    if settings.phase == "domain" and not plan.get("bypass"):
+        source = "read_parquet(getvariable('tnx_dir') || '/__DOMAIN_PARQUET__')"
+        if plan.get("type_3_reassign"):
+            source = (
+                "(SELECT e.* REPLACE (COALESCE(t3.new_encounter_id, e.encounter_id) "
+                "AS encounter_id) FROM " + source + " AS e "
+                "LEFT JOIN mapsrc.mapstage.type_3_reassignment_map AS t3 "
+                "ON e.patient_id = t3.patient_id "
+                "AND e.encounter_id = t3.original_encounter_id)"
+            )
+        if not plan.get("type_2_reassign", True):
+            start = text.index("CREATE TABLE domainswap.__DOMAIN_DEDUP__ AS")
+            end = text.index("CREATE TABLE domainswap.domain_redate_extrema AS", start)
+            text = text[:start] + (
+                "CREATE TABLE domainswap.__DOMAIN_DEDUP__ AS\n"
+                f"SELECT * FROM {source};\n\n"
+            ) + text[end:]
+        else:
+            text = text.replace("__DOMAIN_SOURCE__", source)
+        if not plan.get("collect_redate_extrema", True):
+            start = text.index("CREATE TABLE domainswap.domain_redate_extrema AS")
+            end = text.index("SELECT 'Step 3 domain rewrite complete", start)
+            text = text[:start] + _empty_redate_extrema() + text[end:]
+    if settings.phase == "finalize" and not plan.get("bypass"):
+        text = text.replace("__REMOVE_UNLINKED__", str(bool(plan.get("remove_unlinked", True))).lower())
+        if plan.get("type_2_counts", True) and not plan.get("type_2_reassign", True):
+            start = text.index("SELECT 'Step 3: cleaning")
+            end = text.index("-- ------------------------------------------------------------\n-- Step 4:", start)
+            text = text[:start] + """
+INSERT INTO dedup.deduplication_validation_metrics VALUES
+    ('step_3', 'step_3_encounter_rows_removed', 0);
+\n""" + text[end:]
+            text = text.replace("DROP TABLE dedup.encounter_tmp;", "DROP VIEW dedup.encounter_tmp;")
+            text = text.replace(
+                "DROP TABLE dedup.encounter_swap;\nDROP VIEW dedup.encounter_tmp;",
+                "DROP VIEW dedup.encounter_tmp;\nDROP TABLE dedup.encounter_swap;",
+            )
+        elif plan.get("type_2_counts", True) and not plan.get("remove_unlinked", True):
+            start = text.index("CREATE OR REPLACE TABLE dedup.old_id_not_linked AS")
+            end = text.index("-- Minimal Step 3 validation", start)
+            text = text[:start] + """
+CREATE TABLE dedup.dateonly_cleanup_counts AS
+SELECT 0::BIGINT AS dateonly_unlinked_encounter_row_removal_count;
+\n""" + text[end:]
+        if plan.get("type_2_counts", True) and not plan.get("collect_redate_extrema", True):
+            start = text.index("SELECT 'Step 4: building")
+            end = text.index("INSERT INTO dedup.deduplication_validation_metrics\nSELECT 'final'", start)
+            drop_working_view = "DROP VIEW dedup.encounter_tmp;\n" if not plan.get("type_2_reassign", True) else "DROP TABLE dedup.encounter_tmp;\n"
+            text = text[:start] + """
+""" + drop_working_view + """
+ALTER TABLE dedup.encounter_swap RENAME TO encounter_dedup;
+INSERT INTO dedup.deduplication_validation_metrics VALUES
+    ('step_4', 'step_4_encounter_rows_redated', 0);
+\n""" + text[end:]
+    if settings.phase == "finalize" and not plan.get("bypass") and not plan.get("type_2_counts", True):
+        text = _common(template) + "CHECKPOINT;\n"
     domain = DOMAINS[settings.domain]
     duplicate_table, duplicate_columns = DUPLICATE_COUNT_DEFINITIONS[
         settings.duplicate_count_domain

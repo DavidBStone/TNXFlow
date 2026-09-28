@@ -1,9 +1,17 @@
 # TriNetX Nextflow ETL
 
-Launch from the repository root after editing the fixed root `paths.yaml`:
+Edit the four fixed configuration files at the repository root, then launch through
+the wrapper:
+
+- `paths.yaml`: input, output, workflow, log, and scratch locations.
+- `machine.yaml`: CPU, memory, spill, worker, and executable settings.
+- `cdm_policies.yaml`: supported CDM transformation rules.
+- `deduplication_policy.yaml`: encounter duplicate actions and Type 1 priority.
 
 ```bash
 ./nextflow_etl/bin/run_nextflow.sh              # plan (default)
+./nextflow_etl/bin/run_nextflow.sh --mode execute --until DUPLICATE_CHECK
+# Review <formatted_dir>/trinetx_duplicate_summary.csv; edit policy if needed.
 ./nextflow_etl/bin/run_nextflow.sh --mode execute
 ./nextflow_etl/bin/run_nextflow.sh --mode execute --until BUILD_CDM
 ./nextflow_etl/bin/run_nextflow.sh --mode accept --steps RAW_DEDUP --reason "Explanation"
@@ -13,6 +21,9 @@ Stages: `RAW_DEDUP`, `FORMAT_TRINETX`, `DUPLICATE_CHECK`, `DEDUPLICATION`,
 `BUILD_CDM`, `FINAL_OMOP_BUILD`, `OMOP_DQD`.
 `--steps` selects stages for manual acceptance; execution uses `--until`.
 Acceptance retains the existing state-helper requirements and failure handling.
+The duplicate report is a detection summary, not a removal estimate; Type 1/2/3
+groups can overlap. A later invocation freezes any policy edits in a new snapshot.
+No special acceptance command is needed for a policy change.
 
 ## Paths and startup
 
@@ -45,30 +56,48 @@ destination ancestors. It does not read clinical file contents.
 Each successful preflight creates a unique read-only snapshot:
 
 ```text
-<nextflow_dir>/runs/<run_id>/paths.resolved.json
+<nextflow_dir>/runs/<run_id>/config.resolved.json
 ```
 
-The snapshot records original values, absolute resolved paths, configuration
-version, provenance, and a normalized fingerprint. Nextflow and its engine
+The snapshot records all four supplied configurations, resolved settings, action
+plans, provenance, and normalized stage fingerprints. Nextflow and its engine
 work/cache/log directories use the same snapshot. Editing YAML after preflight
 does not change an active run. Each new invocation, including resume/plan/accept,
 validates the current YAML and creates a new snapshot. Existing stage-specific
-path fingerprints still determine whether completed outputs may be reused;
-comments and key order do not change those fingerprints.
+fingerprints determine whether completed outputs may be reused. Changes to
+deduplication actions or ranking invalidate `DEDUPLICATION` and downstream
+stages; CDM rules 7/8 also enter that stage's survivor-selection fingerprint.
+Comments and key order do not change those fingerprints.
 
 Bootstrap uses a small temporary protocol file beneath `TMPDIR` (default `/tmp`)
 before configured paths are available; it is removed on success or failure.
 Stage temporary data uses `temp_dir`. Snapshots are retained with run provenance.
 
+## Deduplication policy
+
+The [policy file](../deduplication_policy.yaml) documents every supported action.
+Defaults resolve Type 1 duplicates, reassign Type 2 same-date candidates, re-date
+off-date candidates, remove truly unlinked Type 2 encounters, and reassign Type 3
+cross-patient ID collisions. Users may reorder Type 1's nine visit types. Setting
+`enabled: false` copies formatted encounters and the six supported domain tables
+through the same deduplication output contracts; it does not bypass `RAW_DEDUP` or
+normal OMOP visit-ID assignment. Retained duplicate rows can increase visit counts.
+
+The duplicate check exports `trinetx_duplicate_summary.csv` beside its database in
+the resolved `formatted_dir`. Type 3 work is skipped when no collisions exist.
+When it does run, each domain is written once with the composed Type 3 and Type 2
+identity maps. Null-`unique_id` medication rows count as evidence, while raw row
+references govern encounter-removal safety. The downstream CDM gives every
+surviving visit row a unique numeric `visit_occurrence_id`; patient and source
+encounter ID select candidate visits, with event dates resolving ambiguous matches.
+See [deduplication_logic.md](../deduplication_logic.md) for the exact actions and
+dependencies.
+
 ## Current preflight scope
 
-Implemented: path schema, path resolution, source-file checks, destination checks,
-Python/YAML availability, and snapshot generation. Missing inputs stop `plan` as
-well as execution, before Nextflow launches.
-
-Not yet implemented: full software/package/version checks, required clinical and
-vocabulary filename inventories, machine.yaml resource resolution, and OHDSI or
-deduplication policy validation.
-The existing DuckDB setting and wrapper resource defaults remain in effect until
-machine configuration integration. Do not interpret path preflight as complete
-ETL readiness validation.
+Preflight validates all four fixed YAML files, resolves paths and machine resources,
+checks the configured executables and the Python/YAML prerequisite, and writes one
+immutable snapshot only after configuration succeeds. It checks source-file and
+destination-path prerequisites without reading clinical contents. Full clinical
+and vocabulary inventories and downstream package checks remain the relevant
+stage's responsibility; preflight is not a trial ETL run.

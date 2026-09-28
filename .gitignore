@@ -89,6 +89,8 @@ ETL_Repo_directory_structure.txt
 *_specific.yaml
 OHDSI_v5_ETL_RULE_CATALOG.txt
 datadictionary.pdf
+dedup_policy_implementation.md
+safe/
 
 
 *.status
@@ -105,3 +107,8 @@ nextflow_etl/nextflow_work/
 
 # Incomplete local compliance working document
 /compliance.md
+
+# temporary specific configuration docs
+paths.yaml
+machine.yaml
+

@@ -7,6 +7,7 @@ from .loaders import load_yaml
 from .machine import resolve_machine
 from .paths import resolve_paths, validate_source_files
 from .policies import resolve_policies
+from .deduplication import build_plan, resolve_policy
 from .snapshot import write_snapshot
 from .validation import ConfigurationError
 
@@ -20,6 +21,7 @@ def main():
     source = root / "paths.yaml"
     machine_source = root / "machine.yaml"
     policies_source = root / "cdm_policies.yaml"
+    deduplication_source = root / "deduplication_policy.yaml"
     try:
         supplied = load_yaml(source)
         resolved = resolve_paths(supplied, args.launch_dir)
@@ -40,13 +42,23 @@ def main():
             "supplied": policies_supplied,
             "resolved": policies_resolved,
         }
+        deduplication_supplied = load_yaml(deduplication_source)
+        deduplication_resolved = resolve_policy(deduplication_supplied)
+        deduplication = {
+            "source_file": str(deduplication_source),
+            "supplied": deduplication_supplied,
+            "resolved": deduplication_resolved,
+            "plan": build_plan(deduplication_resolved, policies_resolved),
+        }
         target = write_snapshot(source, supplied, resolved, args.launch_dir,
-                                machine=machine, cdm_policies=policies)
+                                machine=machine, cdm_policies=policies,
+                                deduplication=deduplication)
     except (ConfigurationError, OSError, ValueError, ArithmeticError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 2
     print("Machine configuration validation passed.", file=sys.stderr)
     print("CDM policy configuration validation passed.", file=sys.stderr)
+    print("Deduplication policy configuration validation passed.", file=sys.stderr)
     resources = machine_resolved["resources"]
     print(f"Machine allocation: {resources['cpus']} logical CPUs; "
           f"{resources['memory'] / 1024**3:.2f} GiB ETL memory; "

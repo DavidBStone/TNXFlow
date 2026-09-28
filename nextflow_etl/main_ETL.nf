@@ -2,7 +2,7 @@
 
 nextflow.enable.dsl = 2
 
-// Read paths, machine settings, and CDM policies from the same preflight snapshot.
+// Read all four configurations from the same preflight snapshot.
 // JsonSlurperClassic returns ordinary maps suitable for Nextflow value inputs.
 def snapshotConfiguration() {
     def forbidden = params.keySet().findAll { name -> !(name in ['mode', 'steps', 'until', 'reason']) }
@@ -13,12 +13,16 @@ def snapshotConfiguration() {
     if (snapshot.snapshot_version != 1 || snapshot.config_version != 1 ||
         !(snapshot.resolved instanceof Map) || snapshot.machine?.resolved?.config_version != 1 ||
         snapshot.cdm_policies?.supplied?.config_version != 1 ||
-        !(snapshot.cdm_policies?.resolved instanceof Map)) {
+        !(snapshot.cdm_policies?.resolved instanceof Map) ||
+        snapshot.deduplication?.supplied?.config_version != 1 ||
+        !(snapshot.deduplication?.resolved instanceof Map) ||
+        !(snapshot.deduplication?.plan instanceof Map)) {
         throw new IllegalArgumentException('Invalid preflight configuration snapshot')
     }
     log.info "Configuration snapshot: ${location}"
     [paths: snapshot.resolved, machine: snapshot.machine.resolved,
-     policies: snapshot.cdm_policies.resolved]
+     policies: snapshot.cdm_policies.resolved,
+     deduplicationPlan: snapshot.deduplication.plan]
 }
 
 def validModes() {
@@ -399,6 +403,7 @@ process DEDUPLICATION {
     input:
     val paths
     val machine
+    val deduplicationPlan
     path upstream_marker
 
     output:
@@ -419,6 +424,7 @@ process DEDUPLICATION {
     if [[ "\$state_rc" -eq 0 ]]; then
         set +e
         env ${machineEnvironment('deduplication', machine)} \\
+        DEDUPLICATION_PLAN_JSON=${shellQuote(groovy.json.JsonOutput.toJson(deduplicationPlan))} \\
         TNX_DIR=${shellQuote(paths.formatted_dir)} \\
         LOG_DIR=${shellQuote(paths.logs_dir)} \\
         TEMP_BASE=${shellQuote(paths.temp_dir)} \\
@@ -618,6 +624,7 @@ workflow {
     def paths = configuration.paths
     def machine = configuration.machine
     def policies = configuration.policies
+    def deduplicationPlan = configuration.deduplicationPlan
     validateParams()
 
     if (params.mode.toString() == 'plan') {
@@ -628,7 +635,7 @@ workflow {
         raw_dedup_done = RAW_DEDUP(paths, machine)
         format_done = FORMAT_TRINETX(paths, machine, policies, raw_dedup_done)
         duplicate_check_done = DUPLICATE_CHECK(paths, machine, format_done)
-        deduplication_done = DEDUPLICATION(paths, machine, duplicate_check_done)
+        deduplication_done = DEDUPLICATION(paths, machine, deduplicationPlan, duplicate_check_done)
         build_cdm_done = BUILD_CDM(paths, machine, policies, deduplication_done)
         final_omop_done = FINAL_OMOP_BUILD(paths, machine, policies, build_cdm_done)
         OMOP_DQD(paths, machine, final_omop_done)

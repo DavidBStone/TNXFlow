@@ -11,7 +11,8 @@ def fingerprint(value):
     return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
-def write_snapshot(source, supplied, resolved, launch_dir, machine=None, cdm_policies=None):
+def write_snapshot(source, supplied, resolved, launch_dir, machine=None, cdm_policies=None,
+                   deduplication=None):
     root = Path(resolved["nextflow_dir"]) / "runs"
     root.mkdir(parents=True, exist_ok=True)
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S.%fZ")
@@ -53,6 +54,20 @@ def write_snapshot(source, supplied, resolved, launch_dir, machine=None, cdm_pol
                 "enabled": values,
             }),
             "stage_fingerprints": stage_fingerprints,
+        }
+    if deduplication is not None:
+        plan = deduplication["plan"]
+        action_fingerprint = fingerprint({
+            "config_version": deduplication["supplied"]["config_version"],
+            "plan": plan,
+        })
+        document["deduplication"] = {
+            **deduplication,
+            "settings_fingerprint": fingerprint(deduplication["supplied"]),
+            "stage_fingerprints": {
+                stage: action_fingerprint
+                for stage in ("DEDUPLICATION", "BUILD_CDM", "FINAL_OMOP_BUILD", "OMOP_DQD")
+            },
         }
     temporary = run / ".config.resolved.json.tmp"
     target = run / "config.resolved.json"

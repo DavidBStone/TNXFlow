@@ -11,8 +11,17 @@ while [[ $# -gt 0 ]]; do
   option=${1%%=*}
   case "$option" in
     -h|--help)
-      echo 'Usage: run_nextflow.sh [--mode plan|execute|accept] [--steps STEP,...] [--until STEP] [--reason TEXT]'
-      echo 'Edit repository paths.yaml, machine.yaml, and cdm_policies.yaml for configuration. CLI configuration overrides are not supported.'
+      cat <<'HELP'
+Usage: run_nextflow.sh [--mode plan|execute|accept] [--steps STEP,...] [--until STEP] [--reason TEXT]
+Edit repository-root paths.yaml, machine.yaml, cdm_policies.yaml, and deduplication_policy.yaml.
+Plan is the default; use --mode execute to run stages. Configuration overrides are not supported.
+
+Review encounter duplicates before continuing:
+  run_nextflow.sh --mode execute --until DUPLICATE_CHECK
+  Review trinetx_duplicate_summary.csv in the configured formatted directory.
+  Optionally edit deduplication_policy.yaml, then run --mode execute again.
+A new invocation freezes the current policy in a new snapshot; no special accept step is needed.
+HELP
       exit 0 ;;
     --mode|--steps|--until|--reason)
       if [[ "$1" == *=* ]]; then value=${1#*=}; shift

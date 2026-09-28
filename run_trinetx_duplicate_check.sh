@@ -23,6 +23,7 @@ TEMP_BASE="${TEMP_BASE:?Set TEMP_BASE through Nextflow}"
 DUCKDB_BIN="${DUCKDB_BIN:?Set DUCKDB_BIN through Nextflow}"
 SQL_FILE="${SQL_FILE:?Set SQL_FILE through Nextflow}"
 DB_FILE="$TNX_DIR/trinetx_duplicate_check.duckdb"
+SUMMARY_CSV="$TNX_DIR/trinetx_duplicate_summary.csv"
 LOG_DIR="${LOG_DIR:?Set LOG_DIR through Nextflow}"
 LOCK_RETRY_COUNT="${LOCK_RETRY_COUNT:?Set LOCK_RETRY_COUNT through Nextflow}"
 LOCK_RETRY_SLEEP_SEC="${LOCK_RETRY_SLEEP_SEC:?Set LOCK_RETRY_SLEEP_SEC through Nextflow}"
@@ -49,7 +50,7 @@ cleanup() {
   local status=$?
   trap - EXIT INT TERM HUP
   if [[ "$status" -ne 0 ]]; then
-    rm -f "$DB_FILE" "$DB_FILE.wal"
+    rm -f "$DB_FILE" "$DB_FILE.wal" "$SUMMARY_CSV"
   fi
   rm -rf "$WORKDIR"
   rm -rf -- "$TEMP_DIR"
@@ -84,22 +85,16 @@ done
 # Execution staging
 ###############################################################################
 
-cp "$SQL_FILE" "$RENDERED_SQL"
-
-PYTHONPATH="$RENDERER_ROOT${PYTHONPATH:+:$PYTHONPATH}" \
-  "$PYTHON_BIN" -m etl_sql_renderer duplicate-check \
-  --template "$RENDERED_SQL" \
-  --output "$RENDERED_SQL" \
-  --threads "$THREADS" \
-  --memory-limit "$MEM_LIMIT" \
-  --max-temp-size "$MAX_TEMP_SIZE" \
-  --temp-dir "$TEMP_DIR" \
-  --tnx-dir "$TNX_DIR"
-
-duckdb_cmd=("$DUCKDB_BIN" "$DB_FILE" -f "$RENDERED_SQL")
-if [[ "$NUMACTL" == "1" ]]; then
-  duckdb_cmd=("$NUMACTL_BIN" "--interleave=$NUMA_NODES" "${duckdb_cmd[@]}")
-fi
+render_phase() {
+  local phase=$1
+  shift
+  PYTHONPATH="$RENDERER_ROOT${PYTHONPATH:+:$PYTHONPATH}" \
+    "$PYTHON_BIN" -m etl_sql_renderer duplicate-check \
+    --template "$SQL_FILE" --output "$RENDERED_SQL" --phase "$phase" \
+    --threads "$THREADS" --memory-limit "$MEM_LIMIT" \
+    --max-temp-size "$MAX_TEMP_SIZE" --temp-dir "$TEMP_DIR" \
+    --tnx-dir "$TNX_DIR" --summary-csv "$SUMMARY_CSV" "$@"
+}
 
 ###############################################################################
 # Run-configuration logging
@@ -113,6 +108,7 @@ fi
   echo "RENDERED               : $RENDERED_SQL"
   echo "TNX_DIR                : $TNX_DIR"
   echo "DB_FILE                : $DB_FILE"
+  echo "SUMMARY_CSV            : $SUMMARY_CSV"
   echo "THREADS                : $THREADS"
   echo "MEM_LIMIT              : $MEM_LIMIT"
   echo "TEMP_DIR               : $TEMP_DIR"
@@ -127,10 +123,15 @@ fi
 # Processing
 ###############################################################################
 
-attempt=1
-while true; do
+run_phase() {
+  local phase=$1 attempt=1 cmd_status
+  local -a duckdb_cmd=("$DUCKDB_BIN" "$DB_FILE" -f "$RENDERED_SQL")
+  if [[ "$NUMACTL" == "1" ]]; then
+    duckdb_cmd=("$NUMACTL_BIN" "--interleave=$NUMA_NODES" "${duckdb_cmd[@]}")
+  fi
+  while true; do
   : > "$RUN_OUTPUT"
-  echo "Launching DuckDB attempt $attempt..." | tee -a "$LOG_FILE"
+  echo "Launching $phase attempt $attempt..." | tee -a "$LOG_FILE"
 
   set +e
   "$TIME_BIN" -f 'elapsed_sec=%e cpu_pct=%P max_rss_kb=%M' \
@@ -138,11 +139,11 @@ while true; do
   cmd_status=$?
   set -e
 
-  echo "DuckDB attempt $attempt exit_code=$cmd_status" | tee -a "$LOG_FILE"
+  echo "DuckDB $phase attempt $attempt exit_code=$cmd_status" | tee -a "$LOG_FILE"
   tee -a "$LOG_FILE" <"$RUN_OUTPUT"
 
   if [[ "$cmd_status" -eq 0 ]]; then
-    break
+    return 0
   fi
 
   if grep -q 'Conflicting lock is held' "$RUN_OUTPUT" && [[ "$attempt" -lt "$LOCK_RETRY_COUNT" ]]; then
@@ -152,16 +153,29 @@ while true; do
     continue
   fi
 
-  echo "Duplicate check failed. See log: $LOG_FILE" | tee -a "$LOG_FILE" >&2
-  exit 1
-done
+  echo "Duplicate check $phase failed. See log: $LOG_FILE" | tee -a "$LOG_FILE" >&2
+  return 1
+  done
+}
+
+render_phase detect
+run_phase detect
+TYPE_3_GROUP_COUNT="$("$DUCKDB_BIN" -readonly "$DB_FILE" -noheader -csv -c \
+  'SELECT COUNT(*) FROM dupcheck.type_3_duplicate_groups' </dev/null)"
+[[ "$TYPE_3_GROUP_COUNT" =~ ^[0-9]+$ ]] || { echo "Invalid Type 3 count: $TYPE_3_GROUP_COUNT" >&2; exit 1; }
+log_patient_joins=()
+if (( TYPE_3_GROUP_COUNT > 0 )); then log_patient_joins=(--patient-aware); fi
+echo "Type 3 groups: $TYPE_3_GROUP_COUNT" | tee -a "$LOG_FILE"
+render_phase counts "${log_patient_joins[@]}"
+rm -f "$SUMMARY_CSV"
+run_phase counts
 
 ###############################################################################
 # Final output placement
 ###############################################################################
 
-if [[ ! -s "$DB_FILE" ]]; then
-  echo "Duplicate check failed: output database was not produced: $DB_FILE" | tee -a "$LOG_FILE" >&2
+if [[ ! -s "$DB_FILE" || ! -s "$SUMMARY_CSV" ]]; then
+  echo "Duplicate check failed: expected nonempty outputs: $DB_FILE and $SUMMARY_CSV" | tee -a "$LOG_FILE" >&2
   exit 1
 fi
 
@@ -174,5 +188,6 @@ END_EPOCH="$(date +%s)"
   echo "END                    : $(date --iso-8601=seconds)"
   echo "ELAPSED_SEC            : $((END_EPOCH - START_EPOCH))"
   echo "FINAL_OUTPUT           : $DB_FILE"
+  echo "SUMMARY_CSV            : $SUMMARY_CSV"
   echo "STATUS                 : success"
 } | tee -a "$LOG_FILE"

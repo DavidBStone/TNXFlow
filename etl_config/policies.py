@@ -20,6 +20,7 @@ POLICY_IDS = (
 
 STAGE_RULES = {
     "FORMAT_TRINETX": (1, 2, 5),
+    "DEDUPLICATION": (7, 8),
     "BUILD_CDM": (4, 6, 7, 8, 9, 10, 11, 12),
     "FINAL_OMOP_BUILD": (3,),
 }

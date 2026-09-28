@@ -19,5 +19,5 @@ python3 -c 'import yaml' 2>/dev/null || {
 }
 echo "Python dependency validation passed." >&2
 # Resolve paths first, then machine resources using the resolved scratch path.
-# Python writes one snapshot only after both configurations succeed.
+# Python writes one snapshot only after all four configurations succeed.
 PYTHONPATH="$REPO_DIR" python3 -m etl_config --launch-dir "$PWD"

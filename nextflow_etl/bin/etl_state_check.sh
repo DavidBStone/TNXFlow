@@ -116,18 +116,23 @@ POLICY_STAGES=(FORMAT_TRINETX DUPLICATE_CHECK DEDUPLICATION BUILD_CDM FINAL_OMOP
 "$PYTHON_BIN" -c '
 import json, sys
 with open(sys.argv[1], encoding="utf-8") as handle:
-    policies = json.load(handle)["cdm_policies"]
+    snapshot = json.load(handle)
+    policies = snapshot["cdm_policies"]
     keys = policies["stage_fingerprints"]
+    deduplication_keys = snapshot["deduplication"]["stage_fingerprints"]
 for stage in sys.argv[2:]:
-    print(keys[stage])
+    print(keys[stage], deduplication_keys.get(stage, ""))
 print("1" if policies["resolved"]["include_oncology_and_genomics"] else "0")
 ' "$CONFIG_SNAPSHOT" "${POLICY_STAGES[@]}" > "$SNAPSHOT_DIR/policy_keys"
 mapfile -t policy_keys < "$SNAPSHOT_DIR/policy_keys"
-[[ ${#policy_keys[@]} -eq $((${#POLICY_STAGES[@]} + 1)) ]] || { echo "Invalid CDM policy fingerprints in configuration snapshot" >&2; exit 2; }
+[[ ${#policy_keys[@]} -eq $((${#POLICY_STAGES[@]} + 1)) ]] || { echo "Invalid policy fingerprints in configuration snapshot" >&2; exit 2; }
 RULE_05_ENABLED="${policy_keys[-1]}"
 declare -A POLICY_FINGERPRINTS
+declare -A DEDUPLICATION_FINGERPRINTS
 for index in "${!POLICY_STAGES[@]}"; do
-  POLICY_FINGERPRINTS["${POLICY_STAGES[$index]}"]="${policy_keys[$index]}"
+  read -r cdm_key deduplication_key <<< "${policy_keys[$index]}"
+  POLICY_FINGERPRINTS["${POLICY_STAGES[$index]}"]="$cdm_key"
+  DEDUPLICATION_FINGERPRINTS["${POLICY_STAGES[$index]}"]="$deduplication_key"
 done
 VOCAB_FILES=(CONCEPT.csv CONCEPT_CPT4.csv CONCEPT_ANCESTOR.csv CONCEPT_CLASS.csv CONCEPT_RELATIONSHIP.csv CONCEPT_SYNONYM.csv DOMAIN.csv DRUG_STRENGTH.csv RELATIONSHIP.csv VOCABULARY.csv)
 META_FILES=(patient_cohort.csv readme.txt cohort_details.csv dataset_details.csv manifest.csv)
@@ -282,6 +287,10 @@ code_deps() {
       ;;
     DEDUPLICATION)
       printf '%s\n' "$ETL_DIR/run_trinetx_deduplication.sh" "$SQL_DIR/trinetx_deduplication.sql"
+      printf '%s\n' "$ETL_DIR/etl_config/deduplication/__init__.py" \
+        "$ETL_DIR/etl_config/deduplication/policy.py" \
+        "$ETL_DIR/etl_config/deduplication/plan.py" \
+        "$ETL_DIR/etl_config/validation.py" "$ETL_DIR/etl_config/policies.py"
       renderer_code_deps deduplication
       ;;
     BUILD_CDM)
@@ -312,6 +321,9 @@ configuration_key() {
     done
     if [[ "$1" != RAW_DEDUP ]]; then
       printf 'cdm_policies\0%s\0' "${POLICY_FINGERPRINTS[$1]}"
+    fi
+    if [[ -n "${DEDUPLICATION_FINGERPRINTS[$1]:-}" ]]; then
+      printf 'deduplication\0%s\0' "${DEDUPLICATION_FINGERPRINTS[$1]}"
     fi
   } | sha256sum | cut -d ' ' -f 1
 }
@@ -404,7 +416,7 @@ expected_outputs() {
         printf '%s/%s.parquet\n' "$FORMATTED_DIR" "$table"
       done
       ;;
-    DUPLICATE_CHECK) printf '%s\n' "$FORMATTED_DIR/trinetx_duplicate_check.duckdb" ;;
+    DUPLICATE_CHECK) printf '%s\n' "$FORMATTED_DIR/trinetx_duplicate_check.duckdb" "$FORMATTED_DIR/trinetx_duplicate_summary.csv" ;;
     DEDUPLICATION) printf '%s\n' "$FORMATTED_DIR/deduplication.duckdb" ;;
     BUILD_CDM) printf '%s\n' "$OMOP_DIR/cdm_build.duckdb" ;;
     FINAL_OMOP_BUILD) printf '%s\n' "$OMOP_DIR/Trinetx_OMOP_final.duckdb" ;;

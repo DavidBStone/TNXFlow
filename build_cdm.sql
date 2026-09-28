@@ -530,13 +530,14 @@ FROM (
 CREATE OR REPLACE TABLE map.visit_concept_map AS
 SELECT
   s.source_type,
-  c.concept_id
+  MIN(c.concept_id) AS concept_id
 FROM map.visit_concept_source s
 LEFT JOIN vocab.concept c
   ON c.domain_id = 'Visit'
  AND c.standard_concept = 'S'
  AND c.invalid_reason IS NULL
- AND upper(c.concept_name) = upper(s.concept_name);
+ AND upper(c.concept_name) = upper(s.concept_name)
+GROUP BY s.source_type;
 
 -- Visit build: normalize encounter dates, datetimes, and provenance columns into a
 -- single staging table at the visit grain defined by patient_id + encounter_id

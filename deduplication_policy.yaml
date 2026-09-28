@@ -1,0 +1,53 @@
+# TriNetX encounter deduplication policies.
+# The actions below control the encounter deduplication stage.
+# Warning: changing defaults can change visit counts, types, dates, and event-to-visit
+# assignments, affecting downstream analyses. Retaining duplicates can inflate visits.
+
+
+config_version: 1
+
+# true: apply the actions below. false: copy formatted records through unchanged.
+# Bypass affects encounter deduplication only; RAW_DEDUP remains active.
+enabled: true
+
+type_1:
+  # Same patient_id + encounter_id + start_date appears more than once.
+  # resolve: collapse same-type repeats, then apply the visit-type priority below.
+  # retain: keep these rows; do not apply the priority ranking.
+  action: resolve
+
+  # Users may reorder this list when enabled: true and action: resolve.
+  # Highest priority first. Include all nine codes exactly once; do not remove any.
+  # Unknown/null types rank below recognized types; distinct unknown-only types remain.
+  priority: [IMP, NONAC, SS, OBSENC, EMER, AMB, HH, VR, PRENC]
+
+type_2:
+  # Same patient_id + start_date has multiple encounter IDs.
+  # These three actions apply to different candidate groups and are independent.
+
+  # reassign: choose a survivor among encounters with same-date clinical evidence
+  # and move eligible domain references to it; retain an old encounter if needed
+  # to preserve references outside the rewrite scope.
+  # retain: keep reassignment candidates and their domain references unchanged.
+  reassignment: reassign
+
+  # redate: correct dates of linked candidates lacking same-date evidence, using
+  # earliest/latest usable domain dates. Keep original dates if none are usable.
+  # retain: keep original dates. This does not disable reassignment.
+  redating: redate
+
+  # remove: remove Type 2 encounters with no actual supported-domain references,
+  # including old encounters emptied by reassignment when no references remain.
+  # retain: keep initially unlinked and subsequently emptied encounters.
+  unlinked: remove
+
+type_3:
+  # One encounter_id is shared by multiple patients. Skip correction if none exist.
+  # reassign: the patient with most linked domain rows keeps the original ID
+  # (ties: ascending patient_id); give other patients distinct encounter IDs and
+  # carry those IDs through all their affected encounter rows and domain records.
+  # retain: keep source IDs and use patient_id + encounter_id for affected joins.
+  action: reassign
+
+# Each surviving visit row receives its own unique OMOP visit_occurrence_id.
+# A patient + encounter_id may still correspond to multiple surviving visit rows.

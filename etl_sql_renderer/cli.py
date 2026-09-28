@@ -33,6 +33,9 @@ def _render_duplicate_check(args: argparse.Namespace) -> None:
         temp_dir=args.temp_dir,
         max_temp_size=args.max_temp_size,
         tnx_dir=args.tnx_dir,
+        phase=args.phase,
+        patient_aware=args.patient_aware,
+        summary_csv=args.summary_csv,
     )
     template = Path(args.template).read_text()
     _write_output(args, duplicate_check.render_sql(template, settings))
@@ -56,6 +59,7 @@ def _render_deduplication(args: argparse.Namespace) -> None:
         diagnosis_count_db=args.diagnosis_count_db,
         vitals_count_db=args.vitals_count_db,
         medication_count_db=args.medication_count_db,
+        execution_plan=json.loads(args.execution_plan_json),
     )
     template = Path(args.template).read_text()
     _write_output(args, deduplication.render_sql(template, settings))
@@ -157,6 +161,9 @@ def _add_duplicate_check_parser(subparsers: argparse._SubParsersAction) -> None:
     _add_template_output(parser)
     _add_runtime_settings(parser)
     parser.add_argument("--tnx-dir", required=True, type=_nonempty)
+    parser.add_argument("--phase", choices=("detect", "counts"), required=True)
+    parser.add_argument("--patient-aware", action="store_true")
+    parser.add_argument("--summary-csv", required=True, type=_nonempty)
     parser.set_defaults(handler=_render_duplicate_check)
 
 
@@ -184,6 +191,7 @@ def _add_deduplication_parser(subparsers: argparse._SubParsersAction) -> None:
     parser.add_argument("--diagnosis-count-db", required=True, type=_nonempty)
     parser.add_argument("--vitals-count-db", required=True, type=_nonempty)
     parser.add_argument("--medication-count-db", required=True, type=_nonempty)
+    parser.add_argument("--execution-plan-json", required=True, type=_nonempty)
     parser.set_defaults(handler=_render_deduplication)
 
 

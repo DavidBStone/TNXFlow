@@ -1,0 +1,38 @@
+# Optional cohort date configuration.
+# Save an edited copy as cohort.yaml at the repository root IF you decide to
+# use it for your ETL. This Sample_cohort.yaml is never an active pipeline input.
+# Replace the example cohort numbers and values with those for your download.
+#
+# If cohort.yaml is absent, blocks is [], or an exported cohort has no blocks,
+# use existing observation-period start/end dates for its
+# exported members. Those dates represent inferred record coverage, not the
+# dates on which the original TriNetX query criteria became satisfied.
+#
+# A configured cohort uses its earliest matching event date as BOTH start/end.
+# Values within a block are OR alternatives. Blocks for the same cohort are OR
+# alternatives too. Separate test-code and result blocks mean either matches,
+# not both together. Matching supplies dates only for exported cohort members;
+# it does not add members or rerun the original TriNetX query.
+# Missing/unusable dates are audited and excluded; no dates are fabricated.
+#
+# table: supported table name in the cdm schema of cdm_build.duckdb; no prefix.
+# field: supported column in that table; no SQL expressions or arbitrary fields.
+# values: nonempty list of exact matches. Quote source strings and preserve the
+# code-system/code spelling stored by the ETL. Concept IDs are YAML integers.
+# Date columns are fixed by table; users do not configure them.
+config_version: 1
+
+blocks:
+  # Example cohort 1: date of a matching measurement (HbA1c source code).
+  - cohort_number: 1
+    table: measurement
+    field: measurement_source_value
+    values:
+      - "LOINC:4548-4"
+
+  # Example cohort 2: date of a matching diagnosis source code.
+  - cohort_number: 2
+    table: condition_occurrence
+    field: condition_source_value
+    values:
+      - "ICD-10-CM:E11.9"

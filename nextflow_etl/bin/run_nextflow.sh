@@ -5,6 +5,7 @@ PROJECT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 export NXF_HOME="${NXF_HOME:-$PROJECT_DIR/nextflow_home}"
 export NXF_OFFLINE="${NXF_OFFLINE:-true}"
 
+#READ BASH COMMAND-LINE EXECUTABLE AND ARGUMENTS #####################
 # Execution controls only. Never forward arbitrary Nextflow/configuration flags.
 mode=plan steps='' until_step='' reason=''
 while [[ $# -gt 0 ]]; do
@@ -12,14 +13,19 @@ while [[ $# -gt 0 ]]; do
   case "$option" in
     -h|--help)
       cat <<'HELP'
-Usage: run_nextflow.sh [--mode plan|execute|accept] [--steps STEP,...] [--until STEP] [--reason TEXT]
-Edit repository-root paths.yaml, machine.yaml, cdm_policies.yaml, and deduplication_policy.yaml.
+Usage: 
+run_nextflow.sh [--mode plan|execute|accept] [--steps STEP,...] [--until STEP] [--reason TEXT]
+Examples:
+run_nextflow.sh              # plan (default) - checks pipeline state and reports
+run_nextflow.sh --mode execute --until DUPLICATE_CHECK
+run_nextflow.sh --mode execute
+run_nextflow.sh --mode execute --until BUILD_CDM
+run_nextflow.sh --mode accept --steps RAW_DEDUP --reason "Explanation"
+Supported steps are: RAW_DEDUP|FORMAT_TRINETX|DUPLICATE_CHECK|DEDUPLICATION|BUILD_CDM|FINAL_OMOP_BUILD|OMOP_DQD
+Required and configurable files:
+paths.yaml, machine.yaml, cdm_policies.yaml, and deduplication_policy.yaml.
+Optional cohort.yaml configures cohort dates; without it, observation-period dates are used.
 Plan is the default; use --mode execute to run stages. Configuration overrides are not supported.
-
-Review encounter duplicates before continuing:
-  run_nextflow.sh --mode execute --until DUPLICATE_CHECK
-  Review trinetx_duplicate_summary.csv in the configured formatted directory.
-  Optionally edit deduplication_policy.yaml, then run --mode execute again.
 A new invocation freezes the current policy in a new snapshot; no special accept step is needed.
 HELP
       exit 0 ;;
@@ -54,11 +60,12 @@ if [[ "$mode" == accept && ( -z "$steps" || -z "${reason//[[:space:]]/}" ) ]]; t
   echo 'Error: accept requires --steps and a nonempty --reason.' >&2; exit 2
 fi
 
+#LAUNCH PREFLIGHT AND CAPTURE OUTPUT ##################################
 BOOT_FILE="$(mktemp "${TMPDIR:-/tmp}/trinetx_preflight.XXXXXXXX")"
 trap 'rm -f -- "$BOOT_FILE"' EXIT
 # Run synchronously so preflight failure cannot be lost in process substitution.
 bash "$PROJECT_DIR/bin/etl_preflight.sh" > "$BOOT_FILE"
-mapfile -d '' -t resolved < "$BOOT_FILE"
+mapfile -d '' -t resolved < "$BOOT_FILE" #read preflight output
 [[ ${#resolved[@]} -eq 9 ]] || { echo 'Error: invalid preflight output.' >&2; exit 2; }
 export ETL_CONFIG_SNAPSHOT="${resolved[0]}"
 WORK_DIR=${resolved[1]}
@@ -69,6 +76,8 @@ export JAVA_CMD="${resolved[5]}"
 export ETL_NXF_CPUS="${resolved[6]}"
 export ETL_NXF_MEMORY_BYTES="${resolved[7]}"
 export ETL_NXF_BASH="${resolved[8]}"
+
+#PREPARE RUNTIME DIRECTORIES AND BUILD ARGUMENTS ########################
 # Nextflow gives NXF_JAVA_HOME precedence over JAVA_CMD. The snapshot owns Java
 # selection; likewise, inherited CLI options must not bypass the launcher.
 unset NXF_JAVA_HOME NXF_CLI_OPTS
@@ -78,8 +87,9 @@ run_args=(--mode "$mode")
 [[ -z "$steps" ]] || run_args+=(--steps "$steps")
 [[ -z "$until_step" ]] || run_args+=(--until "$until_step")
 [[ -z "$reason" ]] || run_args+=(--reason "$reason")
+
+#LAUNCH NEXTFLOW WITH CONFIG AND LOGGING #########################################
 MAIN_SCRIPT="$PROJECT_DIR/main_ETL.nf"
-[[ -f "$MAIN_SCRIPT" ]] || MAIN_SCRIPT="$PROJECT_DIR/main.nf"
 rm -f -- "$BOOT_FILE"
 trap - EXIT
 # -C isolates this run from launch-directory/user config and profile overrides.

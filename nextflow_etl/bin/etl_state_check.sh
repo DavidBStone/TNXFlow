@@ -120,8 +120,9 @@ with open(sys.argv[1], encoding="utf-8") as handle:
     policies = snapshot["cdm_policies"]
     keys = policies["stage_fingerprints"]
     deduplication_keys = snapshot["deduplication"]["stage_fingerprints"]
+    cohort_keys = snapshot["cohort"]["stage_fingerprints"]
 for stage in sys.argv[2:]:
-    print(keys[stage], deduplication_keys.get(stage, ""))
+    print(keys[stage], deduplication_keys.get(stage, ""), cohort_keys.get(stage, ""))
 print("1" if policies["resolved"]["include_oncology_and_genomics"] else "0")
 ' "$CONFIG_SNAPSHOT" "${POLICY_STAGES[@]}" > "$SNAPSHOT_DIR/policy_keys"
 mapfile -t policy_keys < "$SNAPSHOT_DIR/policy_keys"
@@ -129,10 +130,12 @@ mapfile -t policy_keys < "$SNAPSHOT_DIR/policy_keys"
 RULE_05_ENABLED="${policy_keys[-1]}"
 declare -A POLICY_FINGERPRINTS
 declare -A DEDUPLICATION_FINGERPRINTS
+declare -A COHORT_FINGERPRINTS
 for index in "${!POLICY_STAGES[@]}"; do
-  read -r cdm_key deduplication_key <<< "${policy_keys[$index]}"
+  read -r cdm_key deduplication_key cohort_key <<< "${policy_keys[$index]}"
   POLICY_FINGERPRINTS["${POLICY_STAGES[$index]}"]="$cdm_key"
   DEDUPLICATION_FINGERPRINTS["${POLICY_STAGES[$index]}"]="$deduplication_key"
+  COHORT_FINGERPRINTS["${POLICY_STAGES[$index]}"]="$cohort_key"
 done
 VOCAB_FILES=(CONCEPT.csv CONCEPT_CPT4.csv CONCEPT_ANCESTOR.csv CONCEPT_CLASS.csv CONCEPT_RELATIONSHIP.csv CONCEPT_SYNONYM.csv DOMAIN.csv DRUG_STRENGTH.csv RELATIONSHIP.csv VOCABULARY.csv)
 META_FILES=(patient_cohort.csv readme.txt cohort_details.csv dataset_details.csv manifest.csv)
@@ -298,7 +301,9 @@ code_deps() {
       renderer_code_deps build_cdm
       ;;
     FINAL_OMOP_BUILD)
-      printf '%s\n' "$ETL_DIR/run_final_omop_build.sh" "$SQL_DIR/final_omop_build.sql" "$ETL_DIR/etl_config/policies.py"
+      printf '%s\n' "$ETL_DIR/run_final_omop_build.sh" "$SQL_DIR/final_omop_build.sql" \
+        "$ETL_DIR/etl_config/policies.py" "$ETL_DIR/etl_config/cohort.py" \
+        "$ETL_DIR/etl_config/validation.py"
       renderer_code_deps final_omop_build
       ;;
     OMOP_DQD) printf '%s\n' "$ETL_DIR/run_omop_data_quality_check.sh" "$R_DIR/omop_data_quality_check.R" ;;
@@ -324,6 +329,9 @@ configuration_key() {
     fi
     if [[ -n "${DEDUPLICATION_FINGERPRINTS[$1]:-}" ]]; then
       printf 'deduplication\0%s\0' "${DEDUPLICATION_FINGERPRINTS[$1]}"
+    fi
+    if [[ -n "${COHORT_FINGERPRINTS[$1]:-}" ]]; then
+      printf 'cohort\0%s\0' "${COHORT_FINGERPRINTS[$1]}"
     fi
   } | sha256sum | cut -d ' ' -f 1
 }
@@ -736,7 +744,7 @@ base_state() {
     fi
     snapshot_status="STALE"; snapshot_reason="no sentinel found"; return
   fi
-  configuration_current "$file" "$step" || { snapshot_status="STALE"; snapshot_reason="path configuration changed or not recorded"; return; }
+  configuration_current "$file" "$step" || { snapshot_status="STALE"; snapshot_reason="configuration changed or not recorded"; return; }
   previous_key=$(sentinel_text "$file" state_key || true)
   [[ "$(normalize_state_key "$previous_key")" == "$(normalize_state_key "$snapshot_state_key")" ]] || { snapshot_status="STALE"; snapshot_reason="mtime state changed"; return; }
 

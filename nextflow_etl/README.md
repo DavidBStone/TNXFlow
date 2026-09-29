@@ -1,5 +1,102 @@
 # TriNetX Nextflow ETL
 
+## Software and data requirements
+
+Use Linux. Install system tools through your package manager. Set executable
+locations in `machine.yaml` and data locations in `paths.yaml`.
+
+**Bash:** Version 5.x is recommended. The scripts use arrays, `wait -n`, and
+`mapfile -d`. Download: https://www.gnu.org/software/bash/
+
+**Nextflow:** Version 25.04 or later is required. The configuration uses the
+`env()` function. This launcher defaults to offline mode, so use Nextflow's
+standalone `-dist` release. Download and install: https://www.nextflow.io/docs/latest/install.html
+
+**Java:** Install a JDK version supported by your Nextflow release. Java 17 or
+21 LTS is recommended; configure R's `rJava` package to use the same JDK.
+Eclipse Temurin downloads: https://adoptium.net/temurin/releases/
+
+**DuckDB command-line program:** The current development configuration uses
+version 1.4.4. The R DuckDB engine must support the same database format.
+Download: https://duckdb.org/docs/stable/installation/
+
+**Python:** Version 3.10 or later, with `pip` and `venv`, is required. The
+`pyproject.toml` file declares PyYAML 6.x as a dependency; installation steps
+are below. Download: https://www.python.org/downloads/
+
+**R and Rscript:** R 4.2 or later is needed for the current R DuckDB package.
+Install the DatabaseConnector, DataQualityDashboard, and duckdb R packages with
+their dependencies. Start with the OHDSI R setup guide:
+https://ohdsi.github.io/Hades/rSetup.html
+Download R: https://cran.r-project.org/
+Download DatabaseConnector: https://CRAN.R-project.org/package=DatabaseConnector
+Download DataQualityDashboard: https://CRAN.R-project.org/package=DataQualityDashboard
+Download the R DuckDB package: https://CRAN.R-project.org/package=duckdb
+
+DuckDB and R package version ranges have not yet been validated across releases.
+Linux source installations may need build tools and system libraries required by
+the R packages. DatabaseConnector may download DuckDB's ICU extension; prepare
+it in the R engine's extension directory before an offline DQD run.
+
+**GNU utilities:** Install GNU Coreutils, Findutils, Grep, awk, and GNU time.
+The scripts use GNU options including `sort --parallel`, `find -printf`, and
+`stat -c`. Download pages:
+Coreutils: https://www.gnu.org/software/coreutils/
+Findutils: https://www.gnu.org/software/findutils/
+Grep: https://www.gnu.org/software/grep/
+GNU awk: https://www.gnu.org/software/gawk/
+GNU time: https://www.gnu.org/software/time/
+
+**numactl:** Optional with `numa_mode: auto` or `off`; required with
+`numa_mode: interleave`. Download: https://github.com/numactl/numactl
+
+### Python setup
+
+From the repository root, create an environment and install the project:
+
+```bash
+python3 -m venv .venv
+source .venv/bin/activate
+python3 -m pip install .
+```
+
+`pip install .` reads `pyproject.toml`, installs `etl_config`, `etl_sql_renderer`,
+and the declared PyYAML dependency. Activate this environment before each launch.
+Set the Python executable in `machine.yaml` to `python3` if this environment is
+on `PATH`, or to the full path of the environment's Python.
+
+### Data requirements
+
+**TriNetX raw export:** Obtain an authorized CSV export through your institution's
+TriNetX access: https://trinetx.com/. Set `raw_dir` to the extracted directory.
+Required core files are `patient.csv`, `encounter.csv`, `diagnosis.csv`,
+`procedure.csv`, `lab_result.csv`, `vitals_signs.csv`, `medication_drug.csv`, and
+`medication_ingredient.csv`. The default oncology/genomics policy also requires
+`chemo_lines.csv`, `genomic.csv`, `oncology_treatment.csv`, `tumor.csv`, and
+`tumor_properties.csv`. Retain `patient_cohort.csv`, `cohort_details.csv`,
+`dataset_details.csv`, `manifest.csv`, and `readme.txt`. Files must match this
+ETL's expected column schemas; a counts-only cohort report is insufficient.
+
+**Athena vocabularies:** Create an Athena account and download a full OMOP v5
+vocabulary package that covers your source code systems: https://athena.ohdsi.org/
+Download instructions: https://github.com/OHDSI/Athena/wiki/Download-Vocabularies
+Follow CPT4 setup and licensing steps when applicable. Set `vocab_dir` to the
+extracted directory containing `CONCEPT.csv`, `CONCEPT_CPT4.csv`,
+`CONCEPT_ANCESTOR.csv`, `CONCEPT_CLASS.csv`, `CONCEPT_RELATIONSHIP.csv`,
+`CONCEPT_SYNONYM.csv`, `DOMAIN.csv`, `DRUG_STRENGTH.csv`, `RELATIONSHIP.csv`,
+and `VOCABULARY.csv`.
+
+**Licensing:** these links direct users to upstream providers; third-party
+software and data retain their own licenses. Software dependencies use open-source
+licenses, including Apache for Nextflow and OHDSI packages, MIT for DuckDB and
+PyYAML, PSF for Python, GPL for GNU tools and R, and GPLv2 with the Classpath
+Exception for Temurin. Athena vocabulary licenses and institutional TriNetX data
+agreements apply separately. See the public TriNetX terms at
+https://trinetx.com/trust-center/terms-of-use/. Download links do not grant
+permission to redistribute vocabularies or patient exports.
+
+## Configure and run
+
 Edit the four fixed configuration files at the repository root, then launch through
 the wrapper:
 
@@ -7,6 +104,8 @@ the wrapper:
 - `machine.yaml`: CPU, memory, spill, worker, and executable settings.
 - `cdm_policies.yaml`: supported CDM transformation rules.
 - `deduplication_policy.yaml`: encounter duplicate actions and Type 1 priority.
+
+An optional repository-root `cohort.yaml` configures cohort dates; see below.
 
 ```bash
 ./nextflow_etl/bin/run_nextflow.sh              # plan (default)
@@ -59,8 +158,9 @@ Each successful preflight creates a unique read-only snapshot:
 <nextflow_dir>/runs/<run_id>/config.resolved.json
 ```
 
-The snapshot records all four supplied configurations, resolved settings, action
-plans, provenance, and normalized stage fingerprints. Nextflow and its engine
+The snapshot records the four required configurations, optional cohort settings,
+resolved settings, action plans, provenance, and normalized stage fingerprints.
+Nextflow and its engine
 work/cache/log directories use the same snapshot. Editing YAML after preflight
 does not change an active run. Each new invocation, including resume/plan/accept,
 validates the current YAML and creates a new snapshot. Existing stage-specific
@@ -95,9 +195,69 @@ dependencies.
 
 ## Current preflight scope
 
-Preflight validates all four fixed YAML files, resolves paths and machine resources,
+Preflight validates the four required YAML files and optional `cohort.yaml`,
+resolves paths and machine resources,
 checks the configured executables and the Python/YAML prerequisite, and writes one
 immutable snapshot only after configuration succeeds. It checks source-file and
 destination-path prerequisites without reading clinical contents. Full clinical
 and vocabulary inventories and downstream package checks remain the relevant
 stage's responsibility; preflight is not a trial ETL run.
+
+## Optional cohort dates
+
+The four existing configuration files remain required.
+An optional repository-root `cohort.yaml` supplies cohort date selectors. Edit
+[Sample_cohort.yaml](../Sample_cohort.yaml) and save it as `cohort.yaml` IF you
+decide to use it for your ETL. The sample file is not read by the pipeline and
+its non-COVID examples must be adapted to your exported cohorts and codes.
+
+If `cohort.yaml` is absent, each exported member's existing observation-period
+start and end dates supply the cohort interval. The same default applies to
+exported cohorts without configured blocks; `blocks: []` uses it for all cohorts.
+This interval represents inferred record coverage for a member selected by
+TriNetX, rather than when the original query criteria became satisfied.
+Unusable dates are audited in `meta.cohort_null_dates` and the corresponding
+membership is excluded. Missing cohort dates do not remove persons or clinical
+records.
+
+The file contains `config_version: 1` and `blocks`. Each block contains exactly
+`cohort_number`, `table`, `field`, and a nonempty `values` list. Cohort numbers
+are positive integers from `cohort_details.csv`; unknown numbers fail during
+final packaging. Tables refer to the `cdm` schema copied from `cdm_build.duckdb`.
+Supported fields and fixed event-date columns are:
+
+| Table | Date column | Exact-match fields |
+|---|---|---|
+| `condition_occurrence` | `condition_start_date` | `condition_concept_id`, `condition_source_value` |
+| `procedure_occurrence` | `procedure_date` | `procedure_concept_id`, `procedure_source_value` |
+| `drug_exposure` | `drug_exposure_start_date` | `drug_concept_id`, `drug_source_value` |
+| `measurement` | `measurement_date` | `measurement_concept_id`, `measurement_source_value`, `value_as_concept_id`, `value_source_value`, `value_as_number` |
+| `observation` | `observation_date` | `observation_concept_id`, `observation_source_value`, `value_as_concept_id`, `value_as_string`, `value_as_number` |
+
+Concept IDs are positive YAML integers, numeric result values are finite YAML
+numbers, and text values are nonempty strings matched exactly. Quote source-code
+strings and preserve the code-system prefix stored by the ETL. Unknown keys,
+unsupported table/field combinations, or malformed configuration fail in preflight.
+Values and blocks for the same cohort are OR alternatives. The first matching
+event date becomes both cohort start and end. A configured cohort with no
+matching usable event date is audited and excluded without falling back to
+observation-period dates. Blocks do not express AND conditions across fields,
+numeric ranges, or the full original TriNetX query. Separate test-code and
+positive-result blocks mean either matches; they do not require a positive
+result for that particular test.
+
+Membership comes from `patient_cohort.csv` and surviving OMOP persons. One shared
+`cohort.cohort_definition` table holds a definition per exported cohort number;
+one shared `cohort.cohort` table holds their memberships. A person can belong to
+several cohorts while sharing the same clinical records. Configuration edits
+affect final packaging and DQD, and are frozen in the existing run snapshot.
+Comments, block/value order, and duplicate alternatives do not invalidate outputs;
+an absent file and `blocks: []` are equivalent. Defaults add no clinical-table
+scan; configured selectors scan only their selected tables, once per table.
+Names come from `cohort_details.csv`; the full README is retained as dataset-level
+provenance in the `readme_text` entry of `cdm.metadata`.
+
+The active `cohort.yaml` is local and excluded from version control. Delete it
+to enable the general default, or use `blocks: []`. In this development checkout,
+the local file selects dates using the existing 71 COVID measurement concept IDs
+for cohort 1; these codes are absent from the public default and sample.

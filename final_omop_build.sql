@@ -643,15 +643,14 @@ FROM read_csv(getvariable('raw_dir') || '/manifest.csv', header = true, all_varc
 
 CREATE OR REPLACE TEMP VIEW parsed_readme AS
 SELECT
+  readme_text,
   regexp_extract(readme_text, 'Study Name: ([^\n]+)', 1) AS study_name,
-  regexp_extract(readme_text, 'Study Name: [^\n]+\n \* Cohort 1: ([^\n]+)', 1) AS cohort_name,
   regexp_extract(readme_text, 'Network Name: ([^\n]+)', 1) AS network_name,
   regexp_extract(readme_text, 'Total number of HCOs: ([0-9]+)', 1) AS readme_hco_count,
   regexp_extract(readme_text, 'Total number of unique patients: ([0-9]+)', 1) AS readme_patient_count,
   regexp_extract(readme_text, 'Requested by: ([^\n]+)', 1) AS requested_by,
   regexp_extract(readme_text, 'Requested on: ([^\n]+)', 1) AS requested_on,
   regexp_extract(readme_text, 'Created on: ([^\n]+)', 1) AS created_on,
-  regexp_extract(readme_text, 'Cohort 1: (https://[^\n]+)', 1) AS cohort_query_url,
   regexp_extract(readme_text, '(https://live[^\n]+available-datasets)', 1) AS available_dataset_url
 FROM raw_readme;
 
@@ -664,14 +663,17 @@ INSERT INTO cdm.cdm_source
 SELECT
   concat('TriNetX OMOP final - ', COALESCE(NULLIF(pr.study_name, ''), 'unknown study')) AS cdm_source_name,
   'TriNetX_OMOP_final' AS cdm_source_abbreviation,
-  'TriNetX Research Network' AS cdm_holder,
+  COALESCE(NULLIF(dd.network_name, ''), NULLIF(pr.network_name, ''), 'TriNetX') AS cdm_holder,
   concat(
-    'TriNetX cohort ', COALESCE(NULLIF(cd.cohort_name, ''), NULLIF(pr.cohort_name, ''), 'unknown'),
+    'TriNetX exported cohorts=', COALESCE((
+      SELECT string_agg(cohort_name, ', ' ORDER BY TRY_CAST(cohort_number AS INTEGER))
+      FROM raw_cohort_details
+    ), 'unknown'),
     '; network=', COALESCE(NULLIF(dd.network_name, ''), NULLIF(pr.network_name, ''), 'unknown'),
     '; unique_patients=', COALESCE(NULLIF(dd.total_number_unique_patients, ''), NULLIF(pr.readme_patient_count, ''), 'unknown'),
     '; hcos=', COALESCE(NULLIF(dd.total_number_HCOs, ''), NULLIF(pr.readme_hco_count, ''), 'unknown')
   ) AS source_description,
-  COALESCE(NULLIF(pr.cohort_query_url, ''), NULLIF(pr.available_dataset_url, ''), getvariable('raw_dir') || '/readme.txt') AS source_documentation_reference,
+  COALESCE(NULLIF(pr.available_dataset_url, ''), getvariable('raw_dir') || '/readme.txt') AS source_documentation_reference,
   'final_omop_build.sql' AS cdm_etl_reference,
   CASE
     WHEN dd.date_created IS NOT NULL AND length(dd.date_created) = 8 THEN omop_date_yyyymmdd(dd.date_created)
@@ -701,8 +703,7 @@ SELECT
     WHERE vocabulary_version IS NOT NULL
   ), 'unknown') AS vocabulary_version
 FROM parsed_readme AS pr
-CROSS JOIN raw_dataset_details AS dd
-CROSS JOIN raw_cohort_details AS cd;
+CROSS JOIN raw_dataset_details AS dd;
 
 -- Compact provenance facts.
 INSERT INTO cdm.metadata
@@ -713,15 +714,15 @@ WITH facts AS (
   UNION ALL SELECT 'raw_trinetx_dir', getvariable('raw_dir')
   UNION ALL SELECT 'vocabulary_dir', getvariable('vocab_dir')
   UNION ALL SELECT 'study_name', study_name FROM parsed_readme
-  UNION ALL SELECT 'cohort_name', cohort_name FROM parsed_readme
+  UNION ALL SELECT 'readme_text', readme_text FROM parsed_readme
   UNION ALL SELECT 'network_name', network_name FROM parsed_readme
   UNION ALL SELECT 'readme_total_hcos', readme_hco_count FROM parsed_readme
   UNION ALL SELECT 'readme_total_unique_patients', readme_patient_count FROM parsed_readme
   UNION ALL SELECT 'requested_by', requested_by FROM parsed_readme
   UNION ALL SELECT 'requested_on', requested_on FROM parsed_readme
   UNION ALL SELECT 'created_on', created_on FROM parsed_readme
-  UNION ALL SELECT 'cohort_query_url', cohort_query_url FROM parsed_readme
   UNION ALL SELECT 'available_dataset_url', available_dataset_url FROM parsed_readme
+  UNION ALL SELECT concat('cohort_name:', cohort_number), cohort_name FROM raw_cohort_details
   UNION ALL SELECT 'dataset_total_number_unique_patients', total_number_unique_patients FROM raw_dataset_details
   UNION ALL SELECT 'dataset_total_number_hcos', total_number_HCOs FROM raw_dataset_details
   UNION ALL SELECT 'dataset_date_created', date_created FROM raw_dataset_details
@@ -742,14 +743,14 @@ FROM facts
 WHERE value_as_string IS NOT NULL
   AND value_as_string <> '';
 
--- One cohort_definition row for the TriNetX cohort.
+-- One cohort_definition row for each exported TriNetX cohort.
 INSERT INTO cohort.cohort_definition
 SELECT
   CAST(cohort_number AS INTEGER) AS cohort_definition_id,
   cohort_name AS cohort_definition_name,
   concat('TriNetX cohort membership for ', cohort_name, '; total_patient_records=', total_patient_records) AS cohort_definition_description,
   32882::INTEGER AS definition_type_concept_id,
-  'cohort_start_date and cohort_end_date = first cdm.measurement.measurement_date where measurement_concept_id is in the curated 71-concept COVID-test Measurement set; memberships without that date are excluded' AS cohort_definition_syntax,
+  'Membership is imported from patient_cohort.csv. Date selectors, when configured for this cohort in cohort.yaml, use the earliest matching event date for both cohort start and end. Without selectors, the OMOP observation period supplies the dates. Memberships without usable dates are excluded. The source README is retained in the readme_text entry in cdm.metadata.' AS cohort_definition_syntax,
   1147314::INTEGER AS subject_concept_id,
   CASE
     WHEN dd.date_created IS NOT NULL AND length(dd.date_created) = 8 THEN omop_date_yyyymmdd(dd.date_created)
@@ -760,43 +761,85 @@ CROSS JOIN raw_dataset_details AS dd;
 
 SELECT current_timestamp AS event_time, 'stage 7 finish: populate source metadata and cohort_definition' AS stage_message;
 
--- Populate cohort.cohort from all mapped patient_cohort rows.
 SELECT current_timestamp AS event_time, 'stage 8 start: populate cohort' AS stage_message;
 
-CREATE OR REPLACE TEMP TABLE tmp_covid_test_dates AS
-SELECT
-  person_id,
-  MIN(measurement_date) AS first_covid_test_date
-FROM cdm.measurement
--- Curated COVID-test Measurement concepts for this OMOP vocabulary snapshot;
--- CVX vaccine codes are excluded.
-WHERE measurement_concept_id IN (
-  586515, 586516, 586522, 586523, 586524, 586526, 586528, 586529,
-  704059, 706158, 706160, 706161, 706163, 706165, 706169, 706170,
-  706175, 706176, 706177, 706178, 706180, 706181, 715260, 715262,
-  715272, 723459, 723471, 723473, 723474, 723475, 723476, 723477,
-  723478, 723479, 742218, 742219, 742223, 742224, 756084, 757677,
-  757678, 757685, 759520, 759535, 759536, 759687, 759689, 759690,
-  759691, 759692, 759734, 801235, 1552293, 1988202, 1988397,
-  36031238, 36031453, 36031734, 36031949, 36032419, 36033641,
-  36033658, 36033659, 36033666, 36661369, 36661375, 36661376,
-  36661377, 36661384, 37310258, 40218805
-)
-GROUP BY person_id;
+CREATE OR REPLACE TEMP TABLE tmp_patient_cohort_source AS
+SELECT DISTINCT
+  TRY_CAST(NULLIF(trim(cohort_number), '') AS INTEGER) AS cohort_definition_id,
+  patient_id::VARCHAR AS patient_id
+FROM read_csv(getvariable('raw_dir') || '/patient_cohort.csv', header = true, all_varchar = true);
 
-CREATE OR REPLACE TEMP TABLE tmp_cohort_candidates AS
-SELECT
-  CAST(pc.cohort_number AS INTEGER) AS cohort_definition_id,
-  pb.person_id AS subject_id,
-  ctd.first_covid_test_date AS cohort_start_date,
-  ctd.first_covid_test_date AS cohort_end_date
-FROM read_csv(getvariable('raw_dir') || '/patient_cohort.csv', header = true, all_varchar = true) AS pc
+SELECT CASE WHEN EXISTS (
+  SELECT 1 FROM tmp_patient_cohort_source
+  WHERE cohort_definition_id IS NULL OR cohort_definition_id < 1
+     OR patient_id IS NULL OR trim(patient_id) = ''
+) THEN error('patient_cohort.csv contains an invalid cohort number or patient_id')
+  ELSE TRUE END;
+
+SELECT CASE WHEN EXISTS (
+  SELECT 1
+  FROM tmp_patient_cohort_source AS pc
+  LEFT JOIN raw_cohort_details AS cd
+    ON TRY_CAST(cd.cohort_number AS INTEGER) = pc.cohort_definition_id
+  WHERE cd.cohort_number IS NULL
+) THEN error('patient_cohort.csv references a cohort missing from cohort_details.csv')
+  ELSE TRUE END;
+
+-- The renderer supplies configured cohort numbers; NULL represents none.
+SELECT CASE WHEN EXISTS (
+  SELECT requested.cohort_definition_id
+  FROM (VALUES __COHORT_REQUESTED_ROWS__) AS requested(cohort_definition_id)
+  LEFT JOIN raw_cohort_details AS cd
+    ON TRY_CAST(cd.cohort_number AS INTEGER) = requested.cohort_definition_id
+  WHERE requested.cohort_definition_id IS NOT NULL
+    AND cd.cohort_number IS NULL
+) THEN error('cohort.yaml references a cohort number missing from cohort_details.csv')
+  ELSE TRUE END;
+
+CREATE OR REPLACE TEMP TABLE tmp_cohort_membership AS
+SELECT DISTINCT
+  pc.cohort_definition_id,
+  pb.person_id AS subject_id
+FROM tmp_patient_cohort_source AS pc
 JOIN srcdb.stage.person_bridge AS pb
   ON pb.patient_id = pc.patient_id
 JOIN cdm.person AS p
-  ON p.person_id = pb.person_id
-LEFT JOIN tmp_covid_test_dates AS ctd
-  ON ctd.person_id = pb.person_id;
+  ON p.person_id = pb.person_id;
+
+-- Unconfigured cohorts use observation periods; configured cohorts use the
+-- earliest matching event date. Only the selector queries are generated.
+CREATE OR REPLACE TEMP TABLE tmp_cohort_dates AS
+SELECT
+  m.cohort_definition_id,
+  m.subject_id,
+  op.observation_period_start_date AS cohort_start_date,
+  op.observation_period_end_date AS cohort_end_date
+FROM tmp_cohort_membership AS m
+JOIN cdm.observation_period AS op ON op.person_id = m.subject_id
+WHERE __COHORT_DEFAULT_FILTER__
+UNION ALL
+SELECT
+  cohort_definition_id,
+  subject_id,
+  MIN(cohort_date) AS cohort_start_date,
+  MIN(cohort_date) AS cohort_end_date
+FROM (
+-- >>> COHORT EVENT DATE QUERIES START
+-- Resolved selector queries are inserted by the final-build renderer.
+-- >>> COHORT EVENT DATE QUERIES END
+) AS event_matches
+GROUP BY cohort_definition_id, subject_id;
+
+CREATE OR REPLACE TEMP TABLE tmp_cohort_candidates AS
+SELECT
+  m.cohort_definition_id,
+  m.subject_id,
+  d.cohort_start_date,
+  d.cohort_end_date
+FROM tmp_cohort_membership AS m
+LEFT JOIN tmp_cohort_dates AS d
+  ON d.cohort_definition_id = m.cohort_definition_id
+ AND d.subject_id = m.subject_id;
 
 CREATE OR REPLACE TABLE meta.cohort_null_dates AS
 SELECT
@@ -807,7 +850,9 @@ SELECT
   NULL::DATE AS replacement_cohort_start_date,
   NULL::DATE AS replacement_cohort_end_date
 FROM tmp_cohort_candidates AS c
-WHERE c.cohort_start_date IS NULL OR c.cohort_end_date IS NULL;
+WHERE c.cohort_start_date IS NULL
+   OR c.cohort_end_date IS NULL
+   OR c.cohort_start_date > c.cohort_end_date;
 
 INSERT INTO cohort.cohort
 SELECT
@@ -817,7 +862,8 @@ SELECT
   cohort_end_date
 FROM tmp_cohort_candidates
 WHERE cohort_start_date IS NOT NULL
-  AND cohort_end_date IS NOT NULL;
+  AND cohort_end_date IS NOT NULL
+  AND cohort_start_date <= cohort_end_date;
 
 SELECT current_timestamp AS event_time, 'stage 8 finish: populate cohort' AS stage_message;
 

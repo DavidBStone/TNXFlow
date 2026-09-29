@@ -90,6 +90,7 @@ ETL_Repo_directory_structure.txt
 OHDSI_v5_ETL_RULE_CATALOG.txt
 datadictionary.pdf
 dedup_policy_implementation.md
+tnx_cohort_implementation.md
 safe/
 
 
@@ -112,3 +113,5 @@ nextflow_etl/nextflow_work/
 paths.yaml
 machine.yaml
 
+# Local cohort selectors may contain research-specific query codes.
+/cohort.yaml

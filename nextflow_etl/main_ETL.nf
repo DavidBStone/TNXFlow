@@ -2,7 +2,7 @@
 
 nextflow.enable.dsl = 2
 
-// Read all four configurations from the same preflight snapshot.
+// Read required and optional configurations from the same preflight snapshot.
 // JsonSlurperClassic returns ordinary maps suitable for Nextflow value inputs.
 def snapshotConfiguration() {
     def forbidden = params.keySet().findAll { name -> !(name in ['mode', 'steps', 'until', 'reason']) }
@@ -16,12 +16,19 @@ def snapshotConfiguration() {
         !(snapshot.cdm_policies?.resolved instanceof Map) ||
         snapshot.deduplication?.supplied?.config_version != 1 ||
         !(snapshot.deduplication?.resolved instanceof Map) ||
-        !(snapshot.deduplication?.plan instanceof Map)) {
+        !(snapshot.deduplication?.plan instanceof Map) ||
+        !(snapshot.cohort?.provided instanceof Boolean) ||
+        snapshot.cohort?.resolved?.config_version != 1 ||
+        !(snapshot.cohort?.resolved?.blocks instanceof List) ||
+        !(snapshot.cohort?.stage_fingerprints instanceof Map) ||
+        !snapshot.cohort.stage_fingerprints.FINAL_OMOP_BUILD ||
+        !snapshot.cohort.stage_fingerprints.OMOP_DQD) {
         throw new IllegalArgumentException('Invalid preflight configuration snapshot')
     }
     log.info "Configuration snapshot: ${location}"
     [paths: snapshot.resolved, machine: snapshot.machine.resolved,
      policies: snapshot.cdm_policies.resolved,
+     cohort: snapshot.cohort.resolved,
      deduplicationPlan: snapshot.deduplication.plan]
 }
 
@@ -66,6 +73,10 @@ def policyEnvironment(policies, stage) {
         values = [CDM_POLICIES_JSON: groovy.json.JsonOutput.toJson(policies)]
     }
     values.collect { name, value -> "${name}=${shellQuote(value)}" }.join(' ')
+}
+
+def cohortEnvironment(cohort) {
+    "COHORT_CONFIG_JSON=${shellQuote(groovy.json.JsonOutput.toJson(cohort))}"
 }
 
 def stateArgs(paths, machine) {
@@ -517,6 +528,7 @@ process FINAL_OMOP_BUILD {
     val paths
     val machine
     val policies
+    val cohort
     path upstream_marker
 
     output:
@@ -536,7 +548,7 @@ process FINAL_OMOP_BUILD {
 
     if [[ "\$state_rc" -eq 0 ]]; then
         set +e
-        env ${machineEnvironment('final_omop_build', machine)} ${policyEnvironment(policies, 'final_omop_build')} \\
+        env ${machineEnvironment('final_omop_build', machine)} ${policyEnvironment(policies, 'final_omop_build')} ${cohortEnvironment(cohort)} \\
         RAW_DIR=${shellQuote(paths.raw_dir)} \\
         OMOP_DIR=${shellQuote(paths.omop_dir)} \\
         VOCAB_DIR=${shellQuote(paths.vocab_dir)} \\
@@ -624,6 +636,7 @@ workflow {
     def paths = configuration.paths
     def machine = configuration.machine
     def policies = configuration.policies
+    def cohort = configuration.cohort
     def deduplicationPlan = configuration.deduplicationPlan
     validateParams()
 
@@ -637,7 +650,7 @@ workflow {
         duplicate_check_done = DUPLICATE_CHECK(paths, machine, format_done)
         deduplication_done = DEDUPLICATION(paths, machine, deduplicationPlan, duplicate_check_done)
         build_cdm_done = BUILD_CDM(paths, machine, policies, deduplication_done)
-        final_omop_done = FINAL_OMOP_BUILD(paths, machine, policies, build_cdm_done)
+        final_omop_done = FINAL_OMOP_BUILD(paths, machine, policies, cohort, build_cdm_done)
         OMOP_DQD(paths, machine, final_omop_done)
     }
 }

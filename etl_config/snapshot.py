@@ -12,7 +12,7 @@ def fingerprint(value):
 
 
 def write_snapshot(source, supplied, resolved, launch_dir, machine=None, cdm_policies=None,
-                   deduplication=None):
+                   deduplication=None, cohort=None):
     root = Path(resolved["nextflow_dir"]) / "runs"
     root.mkdir(parents=True, exist_ok=True)
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S.%fZ")
@@ -67,6 +67,16 @@ def write_snapshot(source, supplied, resolved, launch_dir, machine=None, cdm_pol
             "stage_fingerprints": {
                 stage: action_fingerprint
                 for stage in ("DEDUPLICATION", "BUILD_CDM", "FINAL_OMOP_BUILD", "OMOP_DQD")
+            },
+        }
+    if cohort is not None:
+        settings_fingerprint = fingerprint(cohort["resolved"])
+        document["cohort"] = {
+            **cohort,
+            "settings_fingerprint": settings_fingerprint,
+            "stage_fingerprints": {
+                "FINAL_OMOP_BUILD": settings_fingerprint,
+                "OMOP_DQD": settings_fingerprint,
             },
         }
     temporary = run / ".config.resolved.json.tmp"

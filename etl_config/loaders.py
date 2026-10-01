@@ -1,5 +1,4 @@
 """Strict, safe readers reusable by paths, machine, and policy configurations."""
-import json
 from pathlib import Path
 
 import yaml
@@ -33,16 +32,3 @@ def load_yaml(path):
     except (OSError, UnicodeError, yaml.YAMLError, ConfigurationError) as exc:
         raise ConfigurationError(f"{path}: {exc}") from exc
 
-
-def load_json(path):
-    def unique(pairs):
-        result = {}
-        for key, value in pairs:
-            if key in result:
-                raise ConfigurationError(f"duplicate key '{key}'")
-            result[key] = value
-        return result
-    try:
-        return json.loads(Path(path).read_text(encoding="utf-8"), object_pairs_hook=unique)
-    except (OSError, UnicodeError, ValueError) as exc:
-        raise ConfigurationError(f"{path}: {exc}") from exc

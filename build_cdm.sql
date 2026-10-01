@@ -3960,6 +3960,34 @@ SELECT CASE
   ELSE 'Step 9a-plan-validate: condition_occurrence chunk ID ranges are contiguous'
 END AS status_message;
 
+-- Keep both assemble globs valid even when this domain has no chunks.
+COPY (SELECT
+  NULL::BIGINT AS condition_occurrence_id,
+  person_id::BIGINT AS person_id,
+  condition_concept_id::INTEGER AS condition_concept_id,
+  condition_start_date,
+  condition_start_datetime,
+  condition_end_date,
+  condition_end_datetime,
+  condition_type_concept_id::INTEGER AS condition_type_concept_id,
+  condition_status_concept_id::INTEGER AS condition_status_concept_id,
+  stop_reason::VARCHAR AS stop_reason,
+  NULL::BIGINT AS provider_id,
+  visit_occurrence_id::BIGINT AS visit_occurrence_id,
+  NULL::BIGINT AS visit_detail_id,
+  condition_source_value::VARCHAR AS condition_source_value,
+  condition_source_concept_id::INTEGER AS condition_source_concept_id,
+  NULL::VARCHAR AS condition_status_source_value
+FROM stage.condition_all
+WHERE false) TO (
+  getvariable('finalize_output_dir') || '/condition/empty.parquet'
+) (FORMAT PARQUET, COMPRESSION ZSTD);
+COPY (SELECT NULL::BIGINT AS condition_occurrence_id, NULL::BIGINT AS batch_id,
+             NULL::VARCHAR AS source_table, NULL::BIGINT AS event_row_id
+      WHERE false) TO (
+  getvariable('finalize_output_dir') || '/condition_bridge/empty.parquet'
+) (FORMAT PARQUET, COMPRESSION ZSTD);
+
 CHECKPOINT;
 
 -- >>> FINALIZE CONDITION CHUNK START
@@ -4066,7 +4094,7 @@ FROM read_parquet(getvariable('finalize_output_dir') || '/condition_bridge/*.par
 
 WITH expected AS (
   SELECT
-    SUM(row_count)::BIGINT AS row_count,
+    COALESCE(SUM(row_count), 0)::BIGINT AS row_count,
     MIN(condition_id_start)::BIGINT AS min_condition_occurrence_id,
     MAX(condition_id_end)::BIGINT AS max_condition_occurrence_id
   FROM meta.resume_condition_chunk_plan
@@ -4162,6 +4190,34 @@ SELECT CASE
   THEN error('procedure_occurrence chunk plan validation failed: non-contiguous or mis-sized ID range')
   ELSE 'Step 9b-plan-validate: procedure_occurrence chunk ID ranges are contiguous'
 END AS status_message;
+
+-- Keep both assemble globs valid even when this domain has no chunks.
+COPY (SELECT
+  NULL::BIGINT AS procedure_occurrence_id,
+  person_id::BIGINT AS person_id,
+  procedure_concept_id::INTEGER AS procedure_concept_id,
+  procedure_date,
+  procedure_datetime,
+  procedure_end_date,
+  procedure_end_datetime,
+  procedure_type_concept_id::INTEGER AS procedure_type_concept_id,
+  modifier_concept_id::INTEGER AS modifier_concept_id,
+  quantity::INTEGER AS quantity,
+  NULL::BIGINT AS provider_id,
+  visit_occurrence_id::BIGINT AS visit_occurrence_id,
+  NULL::BIGINT AS visit_detail_id,
+  procedure_source_value::VARCHAR AS procedure_source_value,
+  procedure_source_concept_id::INTEGER AS procedure_source_concept_id,
+  NULL::VARCHAR AS modifier_source_value
+FROM stage.procedure_all
+WHERE false) TO (
+  getvariable('finalize_output_dir') || '/procedure/empty.parquet'
+) (FORMAT PARQUET, COMPRESSION ZSTD);
+COPY (SELECT NULL::BIGINT AS procedure_occurrence_id, NULL::BIGINT AS batch_id,
+             NULL::VARCHAR AS source_table, NULL::BIGINT AS event_row_id
+      WHERE false) TO (
+  getvariable('finalize_output_dir') || '/procedure_bridge/empty.parquet'
+) (FORMAT PARQUET, COMPRESSION ZSTD);
 
 CHECKPOINT;
 
@@ -4269,7 +4325,7 @@ FROM read_parquet(getvariable('finalize_output_dir') || '/procedure_bridge/*.par
 
 WITH expected AS (
   SELECT
-    SUM(row_count)::BIGINT AS row_count,
+    COALESCE(SUM(row_count), 0)::BIGINT AS row_count,
     MIN(procedure_id_start)::BIGINT AS min_procedure_occurrence_id,
     MAX(procedure_id_end)::BIGINT AS max_procedure_occurrence_id
   FROM meta.resume_procedure_chunk_plan
@@ -4319,7 +4375,7 @@ WHERE measurement_allowed(measurement_concept_id, value_as_number, value_as_conc
 
 CREATE OR REPLACE TABLE meta.resume_measurement_bridge_sources AS
 SELECT *
-FROM (VALUES ('tumor')) AS t(source_table);
+FROM (VALUES ('tumor_properties'), ('tumor'), ('genomic')) AS t(source_table);
 
 CREATE OR REPLACE TABLE meta.resume_measurement_chunk_plan AS
 WITH source_priority AS (
@@ -4426,6 +4482,14 @@ SELECT
   NULL::BIGINT AS event_row_id
 WHERE 1 = 0;
 
+-- Keep both assemble globs valid even when this domain has no chunks.
+COPY (SELECT * FROM cdm.measurement) TO (
+  getvariable('finalize_output_dir') || '/measurement/empty.parquet'
+) (FORMAT PARQUET, COMPRESSION ZSTD);
+COPY (SELECT * FROM stage.measurement_id_bridge) TO (
+  getvariable('finalize_output_dir') || '/measurement_bridge/empty.parquet'
+) (FORMAT PARQUET, COMPRESSION ZSTD);
+
 CHECKPOINT;
 
 -- >>> FINALIZE MEASUREMENT CHUNK START
@@ -4465,7 +4529,9 @@ FROM read_parquet(
 ) m
 JOIN chunk_plan cp
   ON m.source_table = cp.source_table
- AND FLOOR((m.person_id - 1) / CAST(getvariable('measurement_person_chunk_size') AS DOUBLE))::BIGINT = cp.chunk_id;
+ AND FLOOR((m.person_id - 1) / CAST(getvariable('measurement_person_chunk_size') AS DOUBLE))::BIGINT = cp.chunk_id
+WHERE measurement_allowed(m.measurement_concept_id, m.value_as_number, m.value_as_concept_id,
+                          m.value_source_value, m.unit_concept_id);
 
 WITH chunk_plan AS (
   SELECT *
@@ -4560,13 +4626,13 @@ FROM read_parquet(getvariable('finalize_output_dir') || '/measurement_bridge/*.p
 
 WITH expected AS (
   SELECT
-    SUM(row_count)::BIGINT AS row_count,
+    COALESCE(SUM(row_count), 0)::BIGINT AS row_count,
     MIN(measurement_id_start)::BIGINT AS min_measurement_id,
     MAX(measurement_id_end)::BIGINT AS max_measurement_id
   FROM meta.resume_measurement_chunk_plan
 ),
 expected_bridge AS (
-  SELECT SUM(p.row_count)::BIGINT AS bridge_row_count
+  SELECT COALESCE(SUM(p.row_count), 0)::BIGINT AS bridge_row_count
   FROM meta.resume_measurement_chunk_plan p
   JOIN meta.resume_measurement_bridge_sources b
     ON p.source_table = b.source_table
@@ -4718,6 +4784,14 @@ SELECT
   NULL::BIGINT AS event_row_id
 WHERE 1 = 0;
 
+-- Keep both assemble globs valid even when this domain has no chunks.
+COPY (SELECT * FROM cdm.drug_exposure) TO (
+  getvariable('finalize_output_dir') || '/drug/empty.parquet'
+) (FORMAT PARQUET, COMPRESSION ZSTD);
+COPY (SELECT * FROM stage.drug_id_bridge) TO (
+  getvariable('finalize_output_dir') || '/drug_bridge/empty.parquet'
+) (FORMAT PARQUET, COMPRESSION ZSTD);
+
 CHECKPOINT;
 
 -- >>> FINALIZE DRUG CHUNK START
@@ -4757,7 +4831,8 @@ FROM read_parquet(
 ) d
 JOIN chunk_plan cp
   ON d.source_table = cp.source_table
- AND FLOOR((d.person_id - 1) / CAST(getvariable('drug_person_chunk_size') AS DOUBLE))::BIGINT = cp.chunk_id;
+ AND FLOOR((d.person_id - 1) / CAST(getvariable('drug_person_chunk_size') AS DOUBLE))::BIGINT = cp.chunk_id
+WHERE NOT getvariable('rule_04_enabled') OR COALESCE(d.drug_concept_id, 0) <> 0;
 
 WITH chunk_plan AS (
   SELECT *
@@ -4852,13 +4927,13 @@ FROM read_parquet(getvariable('finalize_output_dir') || '/drug_bridge/*.parquet'
 
 WITH expected AS (
   SELECT
-    SUM(row_count)::BIGINT AS row_count,
+    COALESCE(SUM(row_count), 0)::BIGINT AS row_count,
     MIN(drug_id_start)::BIGINT AS min_drug_exposure_id,
     MAX(drug_id_end)::BIGINT AS max_drug_exposure_id
   FROM meta.resume_drug_chunk_plan
 ),
 expected_bridge AS (
-  SELECT SUM(p.row_count)::BIGINT AS bridge_row_count
+  SELECT COALESCE(SUM(p.row_count), 0)::BIGINT AS bridge_row_count
   FROM meta.resume_drug_chunk_plan p
   JOIN meta.resume_drug_bridge_sources b
     ON p.source_table = b.source_table
@@ -4951,7 +5026,7 @@ WHERE NOT getvariable('rule_04_enabled') OR COALESCE(observation_concept_id, 0) 
 
 CREATE OR REPLACE TABLE meta.resume_observation_bridge_sources AS
 SELECT *
-FROM (VALUES ('oncology_treatment')) AS t(source_table);
+FROM (VALUES ('oncology_treatment'), ('genomic')) AS t(source_table);
 
 CREATE OR REPLACE TABLE meta.resume_observation_chunk_plan AS
 WITH source_priority AS (
@@ -5054,6 +5129,14 @@ SELECT
   NULL::BIGINT AS event_row_id
 WHERE 1 = 0;
 
+-- Keep both assemble globs valid even when this domain has no chunks.
+COPY (SELECT * FROM cdm.observation) TO (
+  getvariable('finalize_output_dir') || '/observation/empty.parquet'
+) (FORMAT PARQUET, COMPRESSION ZSTD);
+COPY (SELECT * FROM stage.observation_id_bridge) TO (
+  getvariable('finalize_output_dir') || '/observation_bridge/empty.parquet'
+) (FORMAT PARQUET, COMPRESSION ZSTD);
+
 CHECKPOINT;
 
 -- >>> FINALIZE OBSERVATION CHUNK START
@@ -5093,7 +5176,8 @@ FROM read_parquet(
 ) o
 JOIN chunk_plan cp
   ON o.source_table = cp.source_table
- AND FLOOR((o.person_id - 1) / CAST(getvariable('observation_person_chunk_size') AS DOUBLE))::BIGINT = cp.chunk_id;
+ AND FLOOR((o.person_id - 1) / CAST(getvariable('observation_person_chunk_size') AS DOUBLE))::BIGINT = cp.chunk_id
+WHERE NOT getvariable('rule_04_enabled') OR COALESCE(o.observation_concept_id, 0) <> 0;
 
 WITH chunk_plan AS (
   SELECT *
@@ -5186,13 +5270,13 @@ FROM read_parquet(getvariable('finalize_output_dir') || '/observation_bridge/*.p
 
 WITH expected AS (
   SELECT
-    SUM(row_count)::BIGINT AS row_count,
+    COALESCE(SUM(row_count), 0)::BIGINT AS row_count,
     MIN(observation_id_start)::BIGINT AS min_observation_id,
     MAX(observation_id_end)::BIGINT AS max_observation_id
   FROM meta.resume_observation_chunk_plan
 ),
 expected_bridge AS (
-  SELECT SUM(p.row_count)::BIGINT AS bridge_row_count
+  SELECT COALESCE(SUM(p.row_count), 0)::BIGINT AS bridge_row_count
   FROM meta.resume_observation_chunk_plan p
   JOIN meta.resume_observation_bridge_sources b
     ON p.source_table = b.source_table

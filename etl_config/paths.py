@@ -48,7 +48,10 @@ def resolve_paths(settings, launch_dir):
     for key in PATH_KEYS:
         if key not in settings:
             parent, child = DERIVED_PATHS[key]
-            paths[key] = paths[parent] / child
+            try:
+                paths[key] = (paths[parent] / child).resolve()
+            except (OSError, RuntimeError) as exc:
+                _fail(f"{key}: cannot resolve path: {exc}")
             continue
         value = settings[key]
         if not isinstance(value, str) or not value.strip():
@@ -92,7 +95,10 @@ def resolve_paths(settings, launch_dir):
                 _fail(f"{key} conflicts with {other}")
 
     # Internal snapshots use this fixed child; users cannot redirect them.
-    snapshots = paths["nextflow_dir"] / "runs"
+    try:
+        snapshots = (paths["nextflow_dir"] / "runs").resolve()
+    except (OSError, RuntimeError) as exc:
+        _fail(f"reserved snapshot directory cannot be resolved: {exc}")
     for key in PATH_KEYS:
         if key in ("output_root", "nextflow_dir"):
             continue

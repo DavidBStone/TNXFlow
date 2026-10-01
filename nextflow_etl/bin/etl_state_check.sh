@@ -1,6 +1,10 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+# -----------------------------------------------------------------------------
+# 1. Read the request
+#    Check the action and paths passed in by Nextflow.
+# -----------------------------------------------------------------------------
 usage() {
   cat >&2 <<'USAGE'
 Usage:
@@ -14,6 +18,8 @@ should-run exit status:
   0  run this step
   10 fresh/accepted; skip this step
   2  blocked/helper error; do not treat as a clean skip
+
+ Supported steps are: RAW_DEDUP|FORMAT_TRINETX|DUPLICATE_CHECK|DEDUPLICATION|BUILD_CDM|FINAL_OMOP_BUILD|OMOP_DQD 
 USAGE
   exit 2
 }
@@ -96,7 +102,10 @@ for name in PROJECT_DIR STATE_DIR LOGS_DIR ETL_DIR SQL_DIR R_DIR WRAPPER_LOGS_DI
 done
 [[ -f "$CONFIG_SNAPSHOT" ]] || { echo "Missing configuration snapshot: $CONFIG_SNAPSHOT" >&2; exit 2; }
 
-# Snapshot files are private to this helper invocation and always cleaned up.
+# -----------------------------------------------------------------------------
+# 2. Prepare the workspace and read the configuration
+#    Use temporary files while loading the policies for this run.
+# -----------------------------------------------------------------------------
 mkdir -p "$TEMP_DIR"
 SNAPSHOT_DIR="$(mktemp -d "$TEMP_DIR/state_XXXXXXXX")"
 cleanup() {
@@ -145,6 +154,10 @@ FORMATTED_TABLES=(
   tumor_properties vitals_signs
 )
 
+# -----------------------------------------------------------------------------
+# 3. Define what matters to each stage
+#    Name the stages, their state files, and the code and settings they use.
+# -----------------------------------------------------------------------------
 is_meta_file() {
   case "$1" in
     patient_cohort.csv|readme.txt|cohort_details.csv|dataset_details.csv|manifest.csv) return 0 ;;
@@ -340,6 +353,10 @@ configuration_current() {
   [[ "$(sentinel_value "$1" configuration_key || true)" == "$(configuration_key "$2")" ]]
 }
 
+# -----------------------------------------------------------------------------
+# 4. Find each stage's inputs and outputs
+#    Gather file lists, timestamps, and other details used to check freshness.
+# -----------------------------------------------------------------------------
 normalize_code_mtimes() {
   local code_mtimes=$1 entry path output=""
   IFS=';' read -r -a entries <<< "$code_mtimes"
@@ -569,6 +586,10 @@ snapshot_raw_metadata_newest_mtime=0
 snapshot_latest_log=""
 snapshot_output_sizes=""
 
+# -----------------------------------------------------------------------------
+# 5. Gather the current state
+#    Record what exists now and flag missing code or required inputs.
+# -----------------------------------------------------------------------------
 load_snapshot() {
   local step=$1 input_tmp expected_tmp actual_tmp code_tmp vocab_tmp meta_tmp missing_tmp
   input_tmp=$(mktemp)
@@ -677,6 +698,10 @@ missing_source_reason() {
   return 1
 }
 
+# -----------------------------------------------------------------------------
+# 6. Decide which stages are ready
+#    Compare current files with saved state and account for upstream stages.
+# -----------------------------------------------------------------------------
 accepted_override_current() {
   local file=$1 mode previous_key
   [[ -f "$file" ]] || return 1
@@ -773,6 +798,10 @@ compute_plan() {
   done
 }
 
+# -----------------------------------------------------------------------------
+# 7. Report or record the result
+#    Print a plan or save acceptance, success, and failure records.
+# -----------------------------------------------------------------------------
 report_plan() {
   local ts report_file step name label
   compute_plan
@@ -898,6 +927,10 @@ mark_failed() {
   printf '%s FAILED %s\n' "$(step_label "$step")" "$REASON_ARG" >&2
 }
 
+# -----------------------------------------------------------------------------
+# 8. Return the decision to Nextflow
+#    Run, skip, or block a stage according to its current status.
+# -----------------------------------------------------------------------------
 should_run() {
   local step=$1
   require_step "$step"

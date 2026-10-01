@@ -19,12 +19,13 @@ def main():
     parser.add_argument("--launch-dir", required=True)
     args = parser.parse_args()
     root = Path(__file__).resolve().parent.parent
-    workflow = root / "nextflow_etl" if (root / "nextflow_etl/main_ETL.nf").is_file() else root
-    path_source = root / "paths.yaml"
-    machine_source = root / "machine.yaml"
-    policies_source = root / "cdm_policies.yaml"
-    deduplication_source = root / "deduplication_policy.yaml"
-    cohort_source = root / "cohort.yaml"
+    workflow = root
+    config = root / "config"
+    path_source = config / "paths.yaml"
+    machine_source = config / "machine.yaml"
+    policies_source = config / "cdm_policies.yaml"
+    deduplication_source = config / "deduplication_policy.yaml"
+    cohort_source = config / "cohort.yaml"
     try:
         supplied = load_yaml(path_source)
         resolved = resolve_paths(supplied, args.launch_dir)

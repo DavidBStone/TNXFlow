@@ -16,9 +16,6 @@ done
 #RESOLVE REPOSITORY ROOT DIRECTORY######################################
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 REPO_DIR="$(cd -- "$SCRIPT_DIR/.." && pwd)"
-if [[ ! -d "$REPO_DIR/etl_config" ]]; then
-  REPO_DIR="$(cd -- "$REPO_DIR/.." && pwd)"
-fi
 
 #CHECK REQUIRED PYTHON AND DEPENDENCIES ###################################
 # Check parser dependencies before loading configuration.
@@ -31,8 +28,8 @@ python3 -c 'import yaml' 2>/dev/null || {
 }
 echo "Python dependency validation passed." >&2
 
-#LAUNCH PYTHON PACKAGE: etl_config TO SET CONFIGURATION AND SNAPSHOT##################
+#LAUNCH PYTHON PACKAGE: etl_config_resolver TO SET CONFIGURATION AND SNAPSHOT##################
 # Resolve paths first, then machine resources using the resolved scratch path.
 # Python writes one snapshot after the four required configurations and the
 # optional cohort configuration have been validated.
-PYTHONPATH="$REPO_DIR" python3 -m etl_config --launch-dir "$PWD"
+PYTHONPATH="$REPO_DIR" python3 -m etl_config_resolver --launch-dir "$PWD"

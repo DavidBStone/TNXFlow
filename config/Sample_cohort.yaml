@@ -1,5 +1,5 @@
 # Optional cohort date configuration.
-# Save an edited copy as cohort.yaml at the repository root IF you decide to
+# Save an edited copy as config/cohort.yaml IF you decide to
 # use it for your ETL. This Sample_cohort.yaml is never an active pipeline input.
 # Replace the example cohort numbers and values with those for your download.
 #

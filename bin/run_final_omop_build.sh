@@ -12,7 +12,7 @@ NUMACTL_BIN="${NUMACTL_BIN:?Set NUMACTL_BIN through Nextflow}"
 NUMA_NODES="${NUMA_NODES?Set NUMA_NODES through Nextflow}"
 PYTHON_BIN="${PYTHON_BIN:?Set PYTHON_BIN through Nextflow}"
 
-RENDERER_ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+RENDERER_ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 STAMP="$(date +%F_%H%M%S)"
 START_EPOCH="$(date +%s)"
 RAW_DIR="${RAW_DIR:?Set RAW_DIR through Nextflow}"

@@ -13,7 +13,7 @@ NUMA_NODES="${NUMA_NODES?Set NUMA_NODES through Nextflow}"
 PYTHON_BIN="${PYTHON_BIN:?Set PYTHON_BIN through Nextflow}"
 TIME_BIN="${TIME_BIN:?Set TIME_BIN through Nextflow}"
 
-RENDERER_ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+RENDERER_ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 STAMP="$(date +%F_%H%M%S)"
 START_EPOCH="$(date +%s)"
 TNX_DIR="${TNX_DIR:?Set TNX_DIR through Nextflow}"

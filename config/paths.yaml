@@ -1,5 +1,5 @@
 # TriNetX ETL paths — active checkout layout.
-# Launch from the repository root: ./nextflow_etl/bin/run_nextflow.sh
+# Launch from the repository root: ./bin/MAIN_launch_etl.sh
 # All relative paths resolve against the original launch directory, NOT this file.
 # If launching elsewhere, replace these values with absolute paths.
 #
@@ -16,13 +16,12 @@
 
 config_version: 1
 
-# Installed sources for the current checkout. After the planned layout migration,
-# use project_dir=".", etl_dir="./bin", sql_dir="./sql", r_dir="./R".
+# Installed sources for the repository layout.
 # project_dir must match the workflow installed with the launcher.
-project_dir: "./nextflow_etl"
-etl_dir: "."
-sql_dir: "."
-r_dir: "."
+project_dir: "."
+etl_dir: "./bin"
+sql_dir: "./sql"
+r_dir: "./R"
 
 # REQUIRED PREPARATION: place the TriNetX CSV export directly in ./raw,
 # or replace raw_dir with the directory containing your existing export.

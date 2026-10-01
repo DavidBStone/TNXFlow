@@ -14,17 +14,17 @@ while [[ $# -gt 0 ]]; do
     -h|--help)
       cat <<'HELP'
 Usage: 
-run_nextflow.sh [--mode plan|execute|accept] [--steps STEP,...] [--until STEP] [--reason TEXT]
+MAIN_launch_etl.sh [--mode plan|execute|accept] [--steps STEP,...] [--until STEP] [--reason TEXT]
 Examples:
-run_nextflow.sh              # plan (default) - checks pipeline state and reports
-run_nextflow.sh --mode execute --until DUPLICATE_CHECK
-run_nextflow.sh --mode execute
-run_nextflow.sh --mode execute --until BUILD_CDM
-run_nextflow.sh --mode accept --steps RAW_DEDUP --reason "Explanation"
+MAIN_launch_etl.sh              # plan (default) - checks pipeline state and reports
+MAIN_launch_etl.sh --mode execute --until DUPLICATE_CHECK
+MAIN_launch_etl.sh --mode execute
+MAIN_launch_etl.sh --mode execute --until BUILD_CDM
+MAIN_launch_etl.sh --mode accept --steps RAW_DEDUP --reason "Explanation"
 Supported steps are: RAW_DEDUP|FORMAT_TRINETX|DUPLICATE_CHECK|DEDUPLICATION|BUILD_CDM|FINAL_OMOP_BUILD|OMOP_DQD
-Required and configurable files:
+Required and configurable files in config/:
 paths.yaml, machine.yaml, cdm_policies.yaml, and deduplication_policy.yaml.
-Optional cohort.yaml configures cohort dates; without it, observation-period dates are used.
+Optional config/cohort.yaml configures cohort dates; without it, observation-period dates are used.
 Plan is the default; use --mode execute to run stages. Configuration overrides are not supported.
 A new invocation freezes the current policy in a new snapshot; no special accept step is needed.
 HELP
@@ -89,7 +89,7 @@ run_args=(--mode "$mode")
 [[ -z "$reason" ]] || run_args+=(--reason "$reason")
 
 #LAUNCH NEXTFLOW WITH CONFIG AND LOGGING #########################################
-MAIN_SCRIPT="$PROJECT_DIR/main_ETL.nf"
+MAIN_SCRIPT="$PROJECT_DIR/main.nf"
 rm -f -- "$BOOT_FILE"
 trap - EXIT
 # -C isolates this run from launch-directory/user config and profile overrides.

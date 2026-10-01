@@ -125,11 +125,10 @@ def validate_source_files(paths, workflow_dir):
     required = [("etl_dir", name) for name in WRAPPERS]
     required += [("sql_dir", name) for name in SQL_FILES]
     required += [("r_dir", "omop_data_quality_check.R"),
+                 ("project_dir", "main.nf"),
                  ("project_dir", "nextflow.config"),
+                 ("project_dir", "bin/MAIN_launch_etl.sh"),
                  ("project_dir", "bin/etl_state_check.sh")]
-    project = Path(paths["project_dir"])
-    if not any((project / name).is_file() for name in ("main_ETL.nf", "main.nf")):
-        _fail(f"workflow main script missing in {project}")
     for key, name in required:
         path = Path(paths[key]) / name
         if not path.is_file() or not os.access(path, os.R_OK):

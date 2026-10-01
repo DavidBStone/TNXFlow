@@ -13,5 +13,5 @@ dependencies = ["PyYAML>=6.0,<7"]
 etl-sql-render = "etl_sql_renderer.cli:main"
 
 [tool.setuptools.packages.find]
-include = ["etl_sql_renderer*", "etl_config*"]
+include = ["etl_sql_renderer*", "etl_config_resolver*"]
 

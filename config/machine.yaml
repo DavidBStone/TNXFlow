@@ -10,7 +10,7 @@
 # Explicit allocations replace auto calculations; percentages are NOT reapplied
 # to explicit values. By default, allocations must fit detected capacity.
 # Set allow_overcommit only when intentionally preserving larger per-worker limits.
-# etl_config.machine validates and resolves this interface for the wrappers.
+# etl_config_resolver.machine validates and resolves this interface for the wrappers.
 
 config_version: 1
 

@@ -6,9 +6,9 @@ nextflow.enable.dsl = 2
 // JsonSlurperClassic returns ordinary maps suitable for Nextflow value inputs.
 def snapshotConfiguration() {
     def forbidden = params.keySet().findAll { name -> !(name in ['mode', 'steps', 'until', 'reason']) }
-    if (forbidden) throw new IllegalArgumentException("Unsupported parameter(s): ${forbidden.join(', ')}. Edit repository configuration files and use run_nextflow.sh.")
+    if (forbidden) throw new IllegalArgumentException("Unsupported parameter(s): ${forbidden.join(', ')}. Edit repository configuration files and use MAIN_launch_etl.sh.")
     def location = System.getenv('ETL_CONFIG_SNAPSHOT')
-    if (!location) throw new IllegalArgumentException('Missing preflight snapshot. Launch through bin/run_nextflow.sh.')
+    if (!location) throw new IllegalArgumentException('Missing preflight snapshot. Launch through bin/MAIN_launch_etl.sh.')
     def snapshot = new groovy.json.JsonSlurperClassic().parseText(new File(location).text)
     if (snapshot.snapshot_version != 1 || snapshot.config_version != 1 ||
         !(snapshot.resolved instanceof Map) || snapshot.machine?.resolved?.config_version != 1 ||

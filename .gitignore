@@ -70,6 +70,7 @@ Thumbs.db
 # --- Historical working archive: exclude from initial repository ---
 
 Archive/
+/working/
 
 # --- Local project-development documents ---
 potential_deduplication_types_summary.md
@@ -97,11 +98,8 @@ safe/
 *.status
 
 # --- Nextflow runtime artifacts ---
-nextflow_etl/.nextflow/
-nextflow_etl/nextflow_home/
-nextflow_etl/nextflow_logs/
-nextflow_etl/nextflow_state/
-nextflow_etl/nextflow_work/
+/.nextflow/
+/nextflow_home/
 
 # Default local ETL outputs and run snapshots
 /etl_output*/
@@ -109,9 +107,5 @@ nextflow_etl/nextflow_work/
 # Incomplete local compliance working document
 /compliance.md
 
-# temporary specific configuration docs
-paths.yaml
-machine.yaml
-
 # Local cohort selectors may contain research-specific query codes.
-/cohort.yaml
+/config/cohort.yaml

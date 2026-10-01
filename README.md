@@ -1,9 +1,16 @@
 # TriNetX Nextflow ETL
 
+`bin/MAIN_launch_etl.sh` launches the complete workflow in `main.nf`.
+Configuration YAMLs are in `config/`; shell wrappers, SQL templates, and R code
+are in `bin/`, `sql/`, and `R/`. The Python packages `etl_config_resolver/` and
+`etl_sql_renderer/` are at the repository root, alongside `pyproject.toml`.
+Documentation belongs in `docs/`. Local software caches in `nextflow_home/` and
+development files in `working/` are excluded from Git.
+
 ## Software and data requirements
 
 Use Linux. Install system tools through your package manager. Set executable
-locations in `machine.yaml` and data locations in `paths.yaml`.
+locations in `config/machine.yaml` and data locations in `config/paths.yaml`.
 
 **Bash:** Version 5.x is recommended. The scripts use arrays, `wait -n`, and
 `mapfile -d`. Download: https://www.gnu.org/software/bash/
@@ -59,9 +66,11 @@ source .venv/bin/activate
 python3 -m pip install .
 ```
 
-`pip install .` reads `pyproject.toml`, installs `etl_config`, `etl_sql_renderer`,
+`pip install .` reads `pyproject.toml`, installs `etl_config_resolver`, `etl_sql_renderer`,
 and the declared PyYAML dependency. Activate this environment before each launch.
-Set the Python executable in `machine.yaml` to `python3` if this environment is
+Reinstall with `python3 -m pip install .` after updating this checkout to include
+the renamed packages in your environment.
+Set the Python executable in `config/machine.yaml` to `python3` if this environment is
 on `PATH`, or to the full path of the environment's Python.
 
 ### Data requirements
@@ -96,23 +105,23 @@ permission to redistribute vocabularies or patient exports.
 
 ## Configure and run
 
-Edit the four fixed configuration files at the repository root, then launch through
-the wrapper:
+From the repository root, edit the four fixed configuration files in `config/`,
+then launch through `bin/MAIN_launch_etl.sh`:
 
-- `paths.yaml`: input, output, workflow, log, and scratch locations.
-- `machine.yaml`: CPU, memory, spill, worker, and executable settings.
-- `cdm_policies.yaml`: supported CDM transformation rules.
-- `deduplication_policy.yaml`: encounter duplicate actions and Type 1 priority.
+- `config/paths.yaml`: input, output, workflow, log, and scratch locations.
+- `config/machine.yaml`: CPU, memory, spill, worker, and executable settings.
+- `config/cdm_policies.yaml`: supported CDM transformation rules.
+- `config/deduplication_policy.yaml`: encounter duplicate actions and Type 1 priority.
 
-An optional repository-root `cohort.yaml` configures cohort dates; see below.
+An optional `config/cohort.yaml` configures cohort dates; see below.
 
 ```bash
-./nextflow_etl/bin/run_nextflow.sh              # plan (default)
-./nextflow_etl/bin/run_nextflow.sh --mode execute --until DUPLICATE_CHECK
+./bin/MAIN_launch_etl.sh              # plan (default)
+./bin/MAIN_launch_etl.sh --mode execute --until DUPLICATE_CHECK
 # Review <formatted_dir>/trinetx_duplicate_summary.csv; edit policy if needed.
-./nextflow_etl/bin/run_nextflow.sh --mode execute
-./nextflow_etl/bin/run_nextflow.sh --mode execute --until BUILD_CDM
-./nextflow_etl/bin/run_nextflow.sh --mode accept --steps RAW_DEDUP --reason "Explanation"
+./bin/MAIN_launch_etl.sh --mode execute
+./bin/MAIN_launch_etl.sh --mode execute --until BUILD_CDM
+./bin/MAIN_launch_etl.sh --mode accept --steps RAW_DEDUP --reason "Explanation"
 ```
 
 The launcher has three modes. `plan` (the default) reports stage status without
@@ -129,7 +138,7 @@ No special acceptance command is needed for a policy change.
 
 ## Paths and startup
 
-The only user path configuration is repository-root `paths.yaml`. It resolves 18
+The only user path configuration is `config/paths.yaml`. It resolves 18
 directory settings with `config_version: 1`. Source paths, `output_root`, and
 `temp_dir` resolve relative to the original launch directory. Relative output
 children resolve against their logical parent: regular outputs against
@@ -137,10 +146,11 @@ children resolve against their logical parent: regular outputs against
 `nextflow_dir`. Consequently, changing `output_root` relocates the default output
 tree. Use an absolute child path to place that child outside its parent.
 
-The YAML source defaults match this checkout: orchestration is in `nextflow_etl/`,
-while wrappers, SQL, and R are at the repository root. The future `bin/sql/R`
-layout requires updating those four source entries after moving the files.
-`project_dir` must identify the workflow that belongs to the launcher.
+The YAML source defaults match the repository layout: `project_dir` is `.`,
+`etl_dir` is `./bin`, `sql_dir` is `./sql`, and `r_dir` is `./R`. Python packages
+remain at the repository root. `project_dir` must identify the workflow that
+belongs to the launcher. Moving a YAML file does not change relative-path
+resolution; launch from the repository root when using these defaults.
 
 The launcher rejects path flags, `-params-file`, `-c`, `-C`, `-profile`, and
 `-w`/`-work-dir`. Old `directory-paths.yaml` examples are no longer launch inputs.
@@ -148,7 +158,7 @@ It pins its own Nextflow configuration; launch-directory and user configuration
 files cannot silently change the run. Use the launcher rather than `nextflow run`
 directly. Automatic `-resume` and custom stage freshness handling remain enabled.
 
-Before Nextflow starts, `bin/etl_preflight.sh` calls the shared `etl_config`
+Before Nextflow starts, `bin/etl_preflight.sh` calls the shared `etl_config_resolver`
 Python package. Install the repository package into the pipeline Python environment
 (`python3 -m pip install .`); it declares the PyYAML dependency and requires Python
 3.10+. Preflight rejects duplicate/unknown keys, invalid values, missing source
@@ -178,7 +188,7 @@ Stage temporary data uses `temp_dir`. Snapshots are retained with run provenance
 
 ## Deduplication policy
 
-The [policy file](../deduplication_policy.yaml) documents every supported action.
+The [policy file](config/deduplication_policy.yaml) documents every supported action.
 Defaults resolve Type 1 duplicates, reassign Type 2 same-date candidates, re-date
 off-date candidates, remove truly unlinked Type 2 encounters, and reassign Type 3
 cross-patient ID collisions. Users may reorder Type 1's nine visit types. Setting
@@ -193,12 +203,10 @@ identity maps. Null-`unique_id` medication rows count as evidence, while raw row
 references govern encounter-removal safety. The downstream CDM gives every
 surviving visit row a unique numeric `visit_occurrence_id`; patient and source
 encounter ID select candidate visits, with event dates resolving ambiguous matches.
-See [deduplication_logic.md](../deduplication_logic.md) for the exact actions and
-dependencies.
 
 ## Current preflight scope
 
-Preflight validates the four required YAML files and optional `cohort.yaml`,
+Preflight validates the four required YAML files and optional `config/cohort.yaml`,
 resolves paths and machine resources,
 checks the configured executables and the Python/YAML prerequisite, and writes one
 immutable snapshot only after configuration succeeds. It checks source-file and
@@ -209,12 +217,12 @@ stage's responsibility; preflight is not a trial ETL run.
 ## Optional cohort dates
 
 The four existing configuration files remain required.
-An optional repository-root `cohort.yaml` supplies cohort date selectors. Edit
-[Sample_cohort.yaml](../Sample_cohort.yaml) and save it as `cohort.yaml` IF you
+An optional `config/cohort.yaml` supplies cohort date selectors. Edit
+[Sample_cohort.yaml](config/Sample_cohort.yaml) and save it as `config/cohort.yaml` IF you
 decide to use it for your ETL. The sample file is not read by the pipeline and
 its non-COVID examples must be adapted to your exported cohorts and codes.
 
-If `cohort.yaml` is absent, each exported member's existing observation-period
+If `config/cohort.yaml` is absent, each exported member's existing observation-period
 start and end dates supply the cohort interval. The same default applies to
 exported cohorts without configured blocks; `blocks: []` uses it for all cohorts.
 This interval represents inferred record coverage for a member selected by
@@ -260,7 +268,5 @@ scan; configured selectors scan only their selected tables, once per table.
 Names come from `cohort_details.csv`; the full README is retained as dataset-level
 provenance in the `readme_text` entry of `cdm.metadata`.
 
-The active `cohort.yaml` is local and excluded from version control. Delete it
-to enable the general default, or use `blocks: []`. In this development checkout,
-the local file selects dates using the existing 71 COVID measurement concept IDs
-for cohort 1; these codes are absent from the public default and sample.
+The active `config/cohort.yaml` is local and excluded from version control. Delete it
+to enable the general default, or use `blocks: []`.

@@ -2,7 +2,7 @@
 
 from dataclasses import dataclass
 
-from etl_config.cohort import TABLE_RULES, resolve_cohort
+from etl_config_resolver.cohort import TABLE_RULES, resolve_cohort
 
 from ..common import (
     RendererError,

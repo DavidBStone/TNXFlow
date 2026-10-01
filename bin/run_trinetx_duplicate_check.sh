@@ -15,7 +15,7 @@ MAX_TEMP_SIZE="${MAX_TEMP_SIZE:?Set MAX_TEMP_SIZE through Nextflow}"
 PYTHON_BIN="${PYTHON_BIN:?Set PYTHON_BIN through Nextflow}"
 TIME_BIN="${TIME_BIN:?Set TIME_BIN through Nextflow}"
 
-RENDERER_ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+RENDERER_ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 TNX_DIR="${TNX_DIR:?Set TNX_DIR through Nextflow}"
 THREADS="${THREADS:?Set THREADS through Nextflow}"
 MEM_LIMIT="${MEM_LIMIT:?Set MEM_LIMIT through Nextflow}"

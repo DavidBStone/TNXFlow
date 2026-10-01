@@ -13,7 +13,7 @@ NUMA_NODES="${NUMA_NODES?Set NUMA_NODES through Nextflow}"
 PYTHON_BIN="${PYTHON_BIN:?Set PYTHON_BIN through Nextflow}"
 TIME_BIN="${TIME_BIN:?Set TIME_BIN through Nextflow}"
 
-RENDERER_ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+RENDERER_ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 TNX_DIR="${TNX_DIR:?Set TNX_DIR through Nextflow}"
 DUPCHECK_DB="$TNX_DIR/trinetx_duplicate_check.duckdb"
 DB_FILE="$TNX_DIR/deduplication.duckdb"
@@ -488,7 +488,7 @@ TYPE_2_CANDIDATE_COUNT="$("$DUCKDB_BIN" -readonly "$DUPCHECK_DB" -noheader -csv 
   'SELECT COUNT(*) FROM dupcheck.type_2_unique_duplicate_encounters' </dev/null)"
 [[ "$TYPE_2_CANDIDATE_COUNT" =~ ^[0-9]+$ ]] || { echo "Invalid Type 2 candidate count: $TYPE_2_CANDIDATE_COUNT" >&2; exit 1; }
 EXECUTION_PLAN_JSON="$(PYTHONPATH="$RENDERER_ROOT${PYTHONPATH:+:$PYTHONPATH}" \
-  "$PYTHON_BIN" -c 'import json, sys; from etl_config.deduplication.plan import resolve_execution; print(json.dumps(resolve_execution(json.loads(sys.argv[3]), int(sys.argv[1]), int(sys.argv[2])), separators=(",", ":")))' \
+  "$PYTHON_BIN" -c 'import json, sys; from etl_config_resolver.deduplication.plan import resolve_execution; print(json.dumps(resolve_execution(json.loads(sys.argv[3]), int(sys.argv[1]), int(sys.argv[2])), separators=(",", ":")))' \
   "$TYPE_3_GROUP_COUNT" "$TYPE_2_CANDIDATE_COUNT" "$DEDUPLICATION_PLAN_JSON")"
 mapfile -t ACTION_FLAGS < <("$PYTHON_BIN" -c \
   'import json,sys; p=json.loads(sys.argv[1]); print(int(p["run_count_workers"])); print(int(p["type_3_reassign"])); print(int(p["bypass"])); print(int(p["type_2_counts"]))' \

@@ -1,6 +1,6 @@
-"""Read machine.yaml and resolve resource allocations; no pipeline execution.
+"""Resolve machine settings and resource allocations; no pipeline execution.
 
-Entry point: load_machine(temp_dir), where temp_dir is already resolved.
+Entry point: resolve_machine(settings, temp_dir), with a resolved scratch path.
 The result is a plain dictionary. All resolved memory/spill sizes are integer
 bytes; CPU counts are logical CPUs. Detection details explain automatic choices.
 """
@@ -13,7 +13,6 @@ import re
 import shutil
 import subprocess
 
-from .loaders import load_yaml
 from .validation import ConfigurationError, check_keys
 
 SERIAL = {"threads": "auto_count", "max_threads": "count", "memory": "auto_size"}
@@ -403,14 +402,3 @@ def resolve_machine(settings, temp_dir):
                                       100, f"{name}.max_temp_size",
                                       allow_overcommit=resources["allow_overcommit"])
     return result
-
-
-def load_machine(temp_dir):
-    """Load only the designated repository-root machine configuration."""
-    source = Path(__file__).resolve().parent.parent / "machine.yaml"
-    try:
-        return resolve_machine(load_yaml(source), temp_dir)
-    except (OSError, ValueError, ArithmeticError) as exc:
-        if isinstance(exc, ConfigurationError):
-            raise
-        raise ConfigurationError(f"machine.yaml: {exc}") from exc

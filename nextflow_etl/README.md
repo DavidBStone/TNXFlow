@@ -47,8 +47,7 @@ Grep: https://www.gnu.org/software/grep/
 GNU awk: https://www.gnu.org/software/gawk/
 GNU time: https://www.gnu.org/software/time/
 
-**numactl:** Optional with `numa_mode: auto` or `off`; required with
-`numa_mode: interleave`. Download: https://github.com/numactl/numactl
+
 
 ### Python setup
 
@@ -116,9 +115,13 @@ An optional repository-root `cohort.yaml` configures cohort dates; see below.
 ./nextflow_etl/bin/run_nextflow.sh --mode accept --steps RAW_DEDUP --reason "Explanation"
 ```
 
+The launcher has three modes. `plan` (the default) reports stage status without
+running ETL stages. `execute` runs stages that need work in order; `--until`
+includes the named stage and stops there. `accept` records stages named by
+`--steps` as manually accepted without running them and requires `--reason`.
+
 Stages: `RAW_DEDUP`, `FORMAT_TRINETX`, `DUPLICATE_CHECK`, `DEDUPLICATION`,
 `BUILD_CDM`, `FINAL_OMOP_BUILD`, `OMOP_DQD`.
-`--steps` selects stages for manual acceptance; execution uses `--until`.
 Acceptance retains the existing state-helper requirements and failure handling.
 The duplicate report is a detection summary, not a removal estimate; Type 1/2/3
 groups can overlap. A later invocation freezes any policy edits in a new snapshot.

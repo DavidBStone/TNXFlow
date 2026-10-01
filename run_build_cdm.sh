@@ -75,6 +75,7 @@ RENDER_DIR="$WORKDIR/rendered_sql"
 PHASE_OUTPUT_DIR="$WORKDIR/phase_outputs"
 WORK_DB_FILE="$WORKDIR/cdm_build_work.duckdb"
 RUN_TAG="$(basename "$WORKDIR")"
+INSTALL_DB="$OUT_DIR/.cdm_build.${RUN_TAG}.installing"
 DUCKDB_TEMP_DIR="$TEMP_DIR/${RUN_TAG}_duckdb_temp"
 PARTITION_DB_FILE="$TEMP_DIR/${RUN_TAG}_partitions.duckdb"
 BATCH_OUTPUT_DIR="$TEMP_DIR/${RUN_TAG}_batch_outputs"
@@ -111,7 +112,8 @@ cleanup() {
   rm -f \
     "$WORK_DB_FILE" "$WORK_DB_FILE.wal" \
     "$BATCH_BASE_DB_FILE" "$BATCH_BASE_DB_FILE.wal" \
-    "$PARTITION_DB_FILE" "$PARTITION_DB_FILE.wal"
+    "$PARTITION_DB_FILE" "$PARTITION_DB_FILE.wal" \
+    "$INSTALL_DB"
   rm -rf "$BATCH_OUTPUT_DIR" "$BATCH_META_OUTPUT_DIR" "$FINALIZE_OUTPUT_DIR"
   rm -rf "$BATCH_WORK_ROOT" "$DUCKDB_TEMP_DIR" "$WORKDIR"
   exit "$status"
@@ -350,24 +352,24 @@ run_batch_job() {
 
 run_parallel_batches() {
   local batch_index=0
-  local active=0
   local failure=0
+  local pid
+  local -a pids=()
   while [[ "$batch_index" -lt "$BATCH_COUNT" ]]; do
     run_batch_job "$batch_index" &
-    active=$((active + 1))
+    pids+=("$!")
     batch_index=$((batch_index + 1))
-    if [[ "$active" -ge "$PARALLEL_BATCH_JOBS" ]]; then
-      if ! wait -n; then
+    if (( ${#pids[@]} >= PARALLEL_BATCH_JOBS )); then
+      if ! wait "${pids[0]}"; then
         failure=1
       fi
-      active=$((active - 1))
+      pids=("${pids[@]:1}")
     fi
   done
-  while [[ "$active" -gt 0 ]]; do
-    if ! wait -n; then
+  for pid in "${pids[@]}"; do
+    if ! wait "$pid"; then
       failure=1
     fi
-    active=$((active - 1))
   done
   if [[ "$failure" -ne 0 ]]; then
     log "One or more parallel batch workers failed."
@@ -389,8 +391,9 @@ run_condition_finalize() {
   local chunk_list="$WORKDIR/condition_chunks.tsv"
   query_db "COPY (SELECT chunk_id, min_person_id, max_person_id, row_count, condition_id_start, condition_id_end FROM meta.resume_condition_chunk_plan ORDER BY chunk_id) TO '/dev/stdout' (FORMAT CSV, DELIMITER '\t', HEADER false);" > "$chunk_list"
 
-  local active=0
   local failure=0
+  local pid
+  local -a pids=()
   while IFS=$'\t' read -r chunk_id min_person_id max_person_id row_count condition_id_start condition_id_end; do
     [[ -n "${chunk_id:-}" ]] || continue
     local chunk_sql="$RENDER_DIR/build_cdm_condition_${chunk_id}.sql"
@@ -399,20 +402,19 @@ run_condition_finalize() {
     run_phase_with_temp_cleanup "$chunk_temp_dir" \
       "condition_chunk" "$chunk_sql" "$WORK_DB_FILE" \
       "chunk_id=$chunk_id;person_range=$min_person_id-$max_person_id;row_count=$row_count;condition_id_start=$condition_id_start;condition_id_end=$condition_id_end" 1 &
-    active=$((active + 1))
-    if [[ "$active" -ge "$FINALIZE_CONDITION_PARALLEL_JOBS" ]]; then
-      if ! wait -n; then
+    pids+=("$!")
+    if (( ${#pids[@]} >= FINALIZE_CONDITION_PARALLEL_JOBS )); then
+      if ! wait "${pids[0]}"; then
         failure=1
         break
       fi
-      active=$((active - 1))
+      pids=("${pids[@]:1}")
     fi
   done < "$chunk_list"
-  while [[ "$active" -gt 0 ]]; do
-    if ! wait -n; then
+  for pid in "${pids[@]}"; do
+    if ! wait "$pid"; then
       failure=1
     fi
-    active=$((active - 1))
   done
   if [[ "$failure" -ne 0 ]]; then
     log "One or more condition finalize chunk workers failed."
@@ -432,8 +434,9 @@ run_procedure_finalize() {
   local chunk_list="$WORKDIR/procedure_chunks.tsv"
   query_db "COPY (SELECT chunk_id, min_person_id, max_person_id, row_count, procedure_id_start, procedure_id_end FROM meta.resume_procedure_chunk_plan ORDER BY chunk_id) TO '/dev/stdout' (FORMAT CSV, DELIMITER '\t', HEADER false);" > "$chunk_list"
 
-  local active=0
   local failure=0
+  local pid
+  local -a pids=()
   while IFS=$'\t' read -r chunk_id min_person_id max_person_id row_count procedure_id_start procedure_id_end; do
     [[ -n "${chunk_id:-}" ]] || continue
     local chunk_sql="$RENDER_DIR/build_cdm_procedure_${chunk_id}.sql"
@@ -442,20 +445,19 @@ run_procedure_finalize() {
     run_phase_with_temp_cleanup "$chunk_temp_dir" \
       "procedure_chunk" "$chunk_sql" "$WORK_DB_FILE" \
       "chunk_id=$chunk_id;person_range=$min_person_id-$max_person_id;row_count=$row_count;procedure_id_start=$procedure_id_start;procedure_id_end=$procedure_id_end" 1 &
-    active=$((active + 1))
-    if [[ "$active" -ge "$FINALIZE_PROCEDURE_PARALLEL_JOBS" ]]; then
-      if ! wait -n; then
+    pids+=("$!")
+    if (( ${#pids[@]} >= FINALIZE_PROCEDURE_PARALLEL_JOBS )); then
+      if ! wait "${pids[0]}"; then
         failure=1
         break
       fi
-      active=$((active - 1))
+      pids=("${pids[@]:1}")
     fi
   done < "$chunk_list"
-  while [[ "$active" -gt 0 ]]; do
-    if ! wait -n; then
+  for pid in "${pids[@]}"; do
+    if ! wait "$pid"; then
       failure=1
     fi
-    active=$((active - 1))
   done
   if [[ "$failure" -ne 0 ]]; then
     log "One or more procedure finalize chunk workers failed."
@@ -475,8 +477,9 @@ run_measurement_finalize() {
   local chunk_list="$WORKDIR/measurement_chunks.tsv"
   query_db "COPY (SELECT source_table, chunk_id, min_person_id, max_person_id, row_count, measurement_id_start, measurement_id_end FROM meta.resume_measurement_chunk_plan ORDER BY source_priority, chunk_id) TO '/dev/stdout' (FORMAT CSV, DELIMITER '\t', HEADER false);" > "$chunk_list"
 
-  local active=0
   local failure=0
+  local pid
+  local -a pids=()
   while IFS=$'\t' read -r source_table chunk_id min_person_id max_person_id row_count measurement_id_start measurement_id_end; do
     [[ -n "${source_table:-}" ]] || continue
     local chunk_sql="$RENDER_DIR/build_cdm_measurement_${source_table}_${chunk_id}.sql"
@@ -485,20 +488,19 @@ run_measurement_finalize() {
     run_phase_with_temp_cleanup "$chunk_temp_dir" \
       "measurement_chunk" "$chunk_sql" "$WORK_DB_FILE" \
       "source_table=$source_table;chunk_id=$chunk_id;person_range=$min_person_id-$max_person_id;row_count=$row_count;measurement_id_start=$measurement_id_start;measurement_id_end=$measurement_id_end" 1 &
-    active=$((active + 1))
-    if [[ "$active" -ge "$FINALIZE_MEASUREMENT_PARALLEL_JOBS" ]]; then
-      if ! wait -n; then
+    pids+=("$!")
+    if (( ${#pids[@]} >= FINALIZE_MEASUREMENT_PARALLEL_JOBS )); then
+      if ! wait "${pids[0]}"; then
         failure=1
         break
       fi
-      active=$((active - 1))
+      pids=("${pids[@]:1}")
     fi
   done < "$chunk_list"
-  while [[ "$active" -gt 0 ]]; do
-    if ! wait -n; then
+  for pid in "${pids[@]}"; do
+    if ! wait "$pid"; then
       failure=1
     fi
-    active=$((active - 1))
   done
   if [[ "$failure" -ne 0 ]]; then
     log "One or more measurement finalize chunk workers failed."
@@ -518,8 +520,9 @@ run_drug_finalize() {
   local chunk_list="$WORKDIR/drug_chunks.tsv"
   query_db "COPY (SELECT source_table, chunk_id, min_person_id, max_person_id, row_count, drug_id_start, drug_id_end FROM meta.resume_drug_chunk_plan ORDER BY source_priority, chunk_id) TO '/dev/stdout' (FORMAT CSV, DELIMITER '\t', HEADER false);" > "$chunk_list"
 
-  local active=0
   local failure=0
+  local pid
+  local -a pids=()
   while IFS=$'\t' read -r source_table chunk_id min_person_id max_person_id row_count drug_id_start drug_id_end; do
     [[ -n "${source_table:-}" ]] || continue
     local chunk_sql="$RENDER_DIR/build_cdm_drug_${source_table}_${chunk_id}.sql"
@@ -528,20 +531,19 @@ run_drug_finalize() {
     run_phase_with_temp_cleanup "$chunk_temp_dir" \
       "drug_chunk" "$chunk_sql" "$WORK_DB_FILE" \
       "source_table=$source_table;chunk_id=$chunk_id;person_range=$min_person_id-$max_person_id;row_count=$row_count;drug_id_start=$drug_id_start;drug_id_end=$drug_id_end" 1 &
-    active=$((active + 1))
-    if [[ "$active" -ge "$FINALIZE_DRUG_PARALLEL_JOBS" ]]; then
-      if ! wait -n; then
+    pids+=("$!")
+    if (( ${#pids[@]} >= FINALIZE_DRUG_PARALLEL_JOBS )); then
+      if ! wait "${pids[0]}"; then
         failure=1
         break
       fi
-      active=$((active - 1))
+      pids=("${pids[@]:1}")
     fi
   done < "$chunk_list"
-  while [[ "$active" -gt 0 ]]; do
-    if ! wait -n; then
+  for pid in "${pids[@]}"; do
+    if ! wait "$pid"; then
       failure=1
     fi
-    active=$((active - 1))
   done
   if [[ "$failure" -ne 0 ]]; then
     log "One or more drug finalize chunk workers failed."
@@ -561,8 +563,9 @@ run_observation_finalize() {
   local chunk_list="$WORKDIR/observation_chunks.tsv"
   query_db "COPY (SELECT source_table, chunk_id, min_person_id, max_person_id, row_count, observation_id_start, observation_id_end FROM meta.resume_observation_chunk_plan ORDER BY source_priority, chunk_id) TO '/dev/stdout' (FORMAT CSV, DELIMITER '\t', HEADER false);" > "$chunk_list"
 
-  local active=0
   local failure=0
+  local pid
+  local -a pids=()
   while IFS=$'\t' read -r source_table chunk_id min_person_id max_person_id row_count observation_id_start observation_id_end; do
     [[ -n "${source_table:-}" ]] || continue
     local chunk_sql="$RENDER_DIR/build_cdm_observation_${source_table}_${chunk_id}.sql"
@@ -571,20 +574,19 @@ run_observation_finalize() {
     run_phase_with_temp_cleanup "$chunk_temp_dir" \
       "observation_chunk" "$chunk_sql" "$WORK_DB_FILE" \
       "source_table=$source_table;chunk_id=$chunk_id;person_range=$min_person_id-$max_person_id;row_count=$row_count;observation_id_start=$observation_id_start;observation_id_end=$observation_id_end" 1 &
-    active=$((active + 1))
-    if [[ "$active" -ge "$FINALIZE_OBSERVATION_PARALLEL_JOBS" ]]; then
-      if ! wait -n; then
+    pids+=("$!")
+    if (( ${#pids[@]} >= FINALIZE_OBSERVATION_PARALLEL_JOBS )); then
+      if ! wait "${pids[0]}"; then
         failure=1
         break
       fi
-      active=$((active - 1))
+      pids=("${pids[@]:1}")
     fi
   done < "$chunk_list"
-  while [[ "$active" -gt 0 ]]; do
-    if ! wait -n; then
+  for pid in "${pids[@]}"; do
+    if ! wait "$pid"; then
       failure=1
     fi
-    active=$((active - 1))
   done
   if [[ "$failure" -ne 0 ]]; then
     log "One or more observation finalize chunk workers failed."
@@ -696,8 +698,10 @@ run_finalize_sequence
 [[ -s "$WORK_DB_FILE" ]] || { log "Expected staged database was not produced: $WORK_DB_FILE"; exit 1; }
 "${query_cmd[@]}" "$WORK_DB_FILE" -c "CHECKPOINT;" </dev/null >>"$LOG_FILE" 2>&1
 [[ ! -e "$WORK_DB_FILE.wal" ]] || { log "Staged database WAL remains after checkpoint: $WORK_DB_FILE.wal"; exit 1; }
+log "Copying completed database to output staging path"
+cp --reflink=auto "$WORK_DB_FILE" "$INSTALL_DB"
 log "Replacing final database"
-mv -f "$WORK_DB_FILE" "$DB_FILE"
+mv -f "$INSTALL_DB" "$DB_FILE"
 rm -f "$DB_FILE.wal"
 
 ###############################################################################

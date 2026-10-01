@@ -225,6 +225,7 @@ CHECKPOINT;
 -- Step 1:
 -- Remove row-level patient+encounter+date duplicates.
 -- ------------------------------------------------------------
+-- >>> TYPE1 RESOLVE START
 SELECT 'Step 1: removing patient+encounter+date duplicates from encounter_tmp' AS status_message;
 
 -- Rank only the Type 1 duplicate rows. This compact staging table feeds both
@@ -270,18 +271,7 @@ WITH keep_distinct AS (
 scored AS (
     SELECT
         kd.*,
-        CASE type
-            WHEN 'IMP' THEN 1
-            WHEN 'NONAC' THEN 2
-            WHEN 'SS' THEN 3
-            WHEN 'OBSENC' THEN 4
-            WHEN 'EMER' THEN 5
-            WHEN 'AMB' THEN 6
-            WHEN 'HH' THEN 7
-            WHEN 'VR' THEN 8
-            WHEN 'PRENC' THEN 9
-            ELSE 999
-        END AS priority_rank
+        __TYPE1_PRIORITY_CASE__ AS priority_rank
     FROM keep_distinct AS kd
 ),
 group_priority AS (
@@ -368,11 +358,13 @@ DROP TABLE dedup.flagged_for_removal;
 -- Save progress after finishing the first major deduplication rule.
 CHECKPOINT;
 
+-- >>> TYPE1 RESOLVE END
 -- ------------------------------------------------------------
 -- Step 2:
 -- Remove patient+date duplicate encounters that are not linked to any
 -- supported domain table (unlinked_encounters).
 -- ------------------------------------------------------------
+-- >>> TYPE2 RESOLVE START
 SELECT 'Step 2: removing unlinked_encounters' AS status_message;
 
 -- The preceding duplicate-count phases wrote compact date-level totals to the stage DB.
@@ -650,6 +642,7 @@ WITH residual AS (
 )
 SELECT encounter_tmp_row_id FROM eligible_losers WHERE protect_rank = 1;
 
+-- >>> TYPE2 REASSIGN START
 CREATE TABLE dedup.encounter_swap AS
 SELECT e.*
 FROM dedup.encounter_tmp AS e
@@ -661,6 +654,7 @@ LEFT JOIN dedup.protected_old_id_rows AS protected
     ON e.encounter_tmp_row_id = protected.encounter_tmp_row_id
 WHERE r.patient_id IS NULL OR protected.encounter_tmp_row_id IS NOT NULL;
 
+-- >>> TYPE2 REASSIGN END
 CREATE TABLE stagedb.mapstage.lab_result_rewrite_map AS
 SELECT DISTINCT
     c.patient_id,
@@ -833,6 +827,7 @@ CREATE SCHEMA IF NOT EXISTS domainswap;
 DROP TABLE IF EXISTS domainswap.__DOMAIN_DEDUP__;
 DROP TABLE IF EXISTS domainswap.domain_redate_extrema;
 
+-- >>> DOMAIN REASSIGN START
 CREATE TABLE domainswap.__DOMAIN_DEDUP__ AS
 SELECT d.* REPLACE (
     COALESCE(all_rows.new_encounter_id, date_only.new_encounter_id, d.encounter_id) AS encounter_id
@@ -848,6 +843,8 @@ LEFT JOIN mapsrc.mapstage.__DOMAIN_MAP__ AS date_only
    AND d.__DOMAIN_DATE_COL__ = date_only.start_date
    AND date_only.reassignment_scope = 'reassign_dateonly';
 
+-- >>> DOMAIN REASSIGN END
+-- >>> DOMAIN EXTREMA START
 CREATE TABLE domainswap.domain_redate_extrema AS
 SELECT
     r.encounter_tmp_row_id,
@@ -868,6 +865,7 @@ GROUP BY
     r.encounter_id,
     r.original_start_date;
 
+-- >>> DOMAIN EXTREMA END
 SELECT 'Step 3 domain rewrite complete: __DOMAIN_NAME__' AS status_message;
 
 CHECKPOINT;
@@ -904,6 +902,7 @@ CHECKPOINT;
 
 ATTACH '__STAGE_DB__' AS stagedb;
 
+-- >>> FINALIZE STEP3 START
 SELECT 'Step 3: cleaning date-only old IDs and recording metrics' AS status_message;
 
 -- Edge cleanup for date-only reassignments:
@@ -911,6 +910,7 @@ SELECT 'Step 3: cleaning date-only old IDs and recording metrics' AS status_mess
 -- ID, but an old-ID encounter row remains, remove that now-unlinked old ID
 -- before Step 4 redating. This uses the already materialized duplicate counts
 -- instead of rescanning the rewritten domain tables.
+-- >>> FINALIZE DATEONLY CLEANUP START
 CREATE OR REPLACE TABLE dedup.old_id_not_linked AS
 WITH old_id_total_linked AS (
     SELECT
@@ -977,6 +977,7 @@ ANTI JOIN dedup.old_id_not_linked AS n
 DROP TABLE dedup.encounter_swap;
 ALTER TABLE dedup.encounter_after_dateonly_cleanup RENAME TO encounter_swap;
 
+-- >>> FINALIZE DATEONLY CLEANUP END
 -- Minimal Step 3 validation: the final Step 3 encounter count must equal the
 -- prior count minus reassignment loser rows and date-only cleanup rows.
 SELECT CASE
@@ -1002,11 +1003,13 @@ SELECT
 FROM dedup.step3_counts
 CROSS JOIN dedup.dateonly_cleanup_counts;
 
+-- >>> FINALIZE STEP3 END
 -- ------------------------------------------------------------
 -- Step 4:
 -- Re-date Type 2 duplicate encounters with linked rows but no same-date domain
 -- rows (redated_encounters).
 -- ------------------------------------------------------------
+-- >>> FINALIZE STEP4 START
 SELECT 'Step 4: building and applying redated_encounters' AS status_message;
 
 CREATE OR REPLACE TABLE dedup.redated_encounters AS
@@ -1065,6 +1068,7 @@ SELECT
     redated_encounter_count
 FROM dedup.step4_counts;
 
+-- >>> FINALIZE STEP4 END
 INSERT INTO dedup.deduplication_validation_metrics
 SELECT 'final', metric, metric_value
 FROM (

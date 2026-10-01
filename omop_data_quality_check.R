@@ -59,7 +59,6 @@ if (!file.exists(db_file)) {
 }
 
 Sys.setenv(DUCKDB_EXTENSION_DIRECTORY = extension_dir)
-.libPaths(c("/usr/local/lib/R/site-library", .libPaths()))
 
 suppressPackageStartupMessages({
   library(DatabaseConnector)

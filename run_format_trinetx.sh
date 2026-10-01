@@ -36,11 +36,7 @@ RULE_02_ENABLED="${RULE_02_ENABLED:?Set RULE_02_ENABLED through Nextflow}"
 RULE_05_ENABLED="${RULE_05_ENABLED:?Set RULE_05_ENABLED through Nextflow}"
 
 ALL_TABLES=(patient oncology_treatment tumor vitals_signs tumor_properties chemo_lines genomic medication_drug medication_ingredient lab_result encounter diagnosis procedure)
-if [[ -n "${TABLES:-}" ]]; then
-  read -r -a TABLE_LIST <<<"${TABLES}"
-else
-  TABLE_LIST=("${ALL_TABLES[@]}")
-fi
+TABLE_LIST=("${ALL_TABLES[@]}")
 
 ###############################################################################
 # Working directories and cleanup
@@ -234,7 +230,7 @@ run_table() {
   local out_tmp="${out}.tmp"
   local rendered_sql="$TMPDIR/format_${table}_${STAMP}_$$.sql"
 
-  set_table_metadata "$table"
+  set_table_metadata "$table" || return $?
 
   if [[ "$RULE_05_ENABLED" == "0" ]]; then
     case "$table" in
@@ -249,7 +245,7 @@ run_table() {
           log "FAIL ${table}: could not write empty policy-excluded parquet"
           return 1
         fi
-        mv -f "$out_tmp" "$out" || return 1
+        mv -f "$out_tmp" "$out" || { log "FAIL ${table}: could not install output"; return 1; }
         log "DONE  ${table} -> ${out} (policy-excluded empty schema)"
         return
         ;;
@@ -266,11 +262,11 @@ run_table() {
   } >>"$LOG_FILE"
 
   local spill_dir="$TMPDIR/spill_$table"
-  mkdir -p "$spill_dir"
-  render_sql "$csv" "$out_tmp" "$rendered_sql" "$spill_dir"
+  mkdir -p "$spill_dir" || return 1
+  render_sql "$csv" "$out_tmp" "$rendered_sql" "$spill_dir" || return 1
 
   local sql_text
-  sql_text="$(<"$rendered_sql")"
+  sql_text="$(<"$rendered_sql")" || return 1
   rm -f "$rendered_sql"
 
   local duckdb_cmd=("$DUCKDB_BIN" -unsigned -c "$sql_text")
@@ -300,7 +296,7 @@ run_table() {
   # Final output
   #############################################################################
 
-  mv -f "$out_tmp" "$out"
+  mv -f "$out_tmp" "$out" || { log "FAIL ${table}: could not install output"; return 1; }
   log "DONE  ${table} -> ${out}"
 }
 

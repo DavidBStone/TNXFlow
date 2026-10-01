@@ -20,10 +20,11 @@ DQD_OUTPUT_DIR="${DQD_OUTPUT_DIR:?Set DQD_OUTPUT_DIR through Nextflow}"
 LOG_DIR="${LOG_DIR:?Set LOG_DIR through Nextflow}"
 R_SCRIPT="${R_SCRIPT:?Set R_SCRIPT through Nextflow}"
 
-CDM_SCHEMA="${CDM_SCHEMA:-cdm}"
-VOCAB_SCHEMA="${VOCAB_SCHEMA:-vocab}"
-RESULTS_SCHEMA="${RESULTS_SCHEMA:-dqd_results}"
-RESULTS_TABLE="${RESULTS_TABLE:-dqdashboard_results}"
+CDM_SCHEMA=cdm
+VOCAB_SCHEMA=vocab
+COHORT_SCHEMA=cohort
+RESULTS_SCHEMA=dqd_results
+RESULTS_TABLE=dqdashboard_results
 
 DQD_THREADS="${DQD_THREADS:?Set DQD_THREADS through Nextflow}"
 DUCKDB_THREADS="${DUCKDB_THREADS:?Set DUCKDB_THREADS through Nextflow}"
@@ -32,7 +33,7 @@ DUCKDB_MAX_TEMP_SIZE="${DUCKDB_MAX_TEMP_SIZE:?Set DUCKDB_MAX_TEMP_SIZE through N
 TEMP_BASE="${TEMP_BASE:?Set TEMP_BASE through Nextflow}"
 NUMACTL="${NUMACTL:?Set NUMACTL through Nextflow}"
 KEEP_TEMP="${KEEP_TEMP:?Set KEEP_TEMP through Nextflow}"
-RUN_ID="${RUN_ID:-dqd_${STAMP}_$$}"
+RUN_ID="dqd_${STAMP}_$$"
 LOG_FILE="$LOG_DIR/omop_data_quality_check_${STAMP}.log"
 DQD_JSON_FILE="$DQD_OUTPUT_DIR/dqd_results_${RUN_ID}.json"
 DQD_CSV_FILE="$DQD_OUTPUT_DIR/dqd_results_${RUN_ID}.csv"
@@ -81,7 +82,8 @@ command -v "$RSCRIPT_BIN" >/dev/null 2>&1 || { echo "Rscript not found" >&2; exi
 ###############################################################################
 
 export DB_FILE DQD_OUTPUT_DIR LOG_DIR
-export CDM_SCHEMA VOCAB_SCHEMA RESULTS_SCHEMA RESULTS_TABLE
+unset CDM_SOURCE_NAME CDM_VERSION
+export CDM_SCHEMA VOCAB_SCHEMA COHORT_SCHEMA RESULTS_SCHEMA RESULTS_TABLE
 export DQD_THREADS DUCKDB_THREADS DUCKDB_MEMORY_LIMIT DUCKDB_MAX_TEMP_SIZE TEMP_DIR KEEP_TEMP RUN_ID
 export DQD_JSON_FILE DQD_CSV_FILE
 export DUCKDB_EXTENSION_DIR

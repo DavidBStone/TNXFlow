@@ -7,6 +7,7 @@ from ..common import (
     ensure_no_placeholders,
     marker_positions,
     replace_known_literals,
+    replace_literal_checked,
     replace_regex_once,
     replace_runtime_settings,
     sql_quote,
@@ -24,6 +25,34 @@ MARKERS = {
     "merge_start": "-- >>> MERGE START",
     "finalize_start": "-- >>> FINALIZE START",
 }
+
+SECTION_MARKERS = {
+    name: f"-- >>> {name.replace('_', ' ').upper()}"
+    for name in (
+        "type1_resolve_start", "type1_resolve_end", "type2_resolve_start",
+        "type2_reassign_start", "type2_reassign_end",
+        "domain_reassign_start", "domain_reassign_end",
+        "domain_extrema_start", "domain_extrema_end",
+        "finalize_step3_start", "finalize_step3_end",
+        "finalize_dateonly_cleanup_start", "finalize_dateonly_cleanup_end",
+        "finalize_step4_start", "finalize_step4_end",
+    )
+}
+
+
+def _replace_section(text: str, start: str, end: str, replacement: str) -> str:
+    positions = marker_positions(
+        text, {start: SECTION_MARKERS[start], end: SECTION_MARKERS[end]}
+    )
+    if positions[start] >= positions[end]:
+        raise RendererError(f"Section markers out of order: {start}, {end}")
+    return text[:positions[start]] + replacement + text[positions[end]:]
+
+
+def _replace_tail(text: str, start: str, replacement: str) -> str:
+    position = marker_positions(text, {start: SECTION_MARKERS[start]})[start]
+    return text[:position] + replacement
+
 
 DOMAINS = {
     "lab_result": {
@@ -432,44 +461,31 @@ def render_sql(template: str, settings: Settings) -> str:
             text = text.replace("__TYPE1_GROUP_JOIN__", "")
             text = text.replace("__TYPE1_GROUP_ID__", "e.encounter_id")
         if not plan.get("type_1_resolve", True):
-            start = text.index("SELECT 'Step 1: removing")
-            end = text.index("-- ------------------------------------------------------------\n-- Step 2:", start)
-            text = text[:start] + (
+            text = _replace_section(
+                text, "type1_resolve_start", "type1_resolve_end",
                 "INSERT INTO dedup.deduplication_validation_metrics VALUES "
                 "('step_1', 'step_1_encounter_rows_removed', 0);\n"
-                "CHECKPOINT;\n\n"
-            ) + text[end:]
+                "CHECKPOINT;\n\n",
+            )
         priority = plan.get("type_1_priority") or (
             "IMP", "NONAC", "SS", "OBSENC", "EMER", "AMB", "HH", "VR", "PRENC"
         )
-        old_ranking = """CASE type
-            WHEN 'IMP' THEN 1
-            WHEN 'NONAC' THEN 2
-            WHEN 'SS' THEN 3
-            WHEN 'OBSENC' THEN 4
-            WHEN 'EMER' THEN 5
-            WHEN 'AMB' THEN 6
-            WHEN 'HH' THEN 7
-            WHEN 'VR' THEN 8
-            WHEN 'PRENC' THEN 9
-            ELSE 999
-        END"""
         new_ranking = "CASE type\n" + "\n".join(
             f"            WHEN '{value}' THEN {index}"
             for index, value in enumerate(priority, 1)
         ) + "\n            ELSE 999\n        END"
         if plan.get("type_1_resolve", True):
-            if text.count(old_ranking) != 1:
-                raise RendererError("Type 1 priority template changed unexpectedly")
-            text = text.replace(old_ranking, new_ranking)
+            text = replace_literal_checked(
+                text, "__TYPE1_PRIORITY_CASE__", new_ranking,
+                "Type 1 priority", expected_count=1,
+            )
         eligibility = plan.get("encounter_eligibility", {})
         text = text.replace("__RULE07__", str(bool(eligibility.get("include_trinetx_derived_clinical_events", True))).lower())
         text = text.replace("__RULE08__", str(bool(eligibility.get("include_nlp_clinical_events", True))).lower())
         text = text.replace("__TYPE1_RESOLVE__", str(bool(plan.get("type_1_resolve", True))).lower())
         text = text.replace("__REMOVE_UNLINKED__", str(bool(plan.get("remove_unlinked", True))).lower())
         if not plan.get("type_2_counts", True):
-            start = text.index("SELECT 'Step 2: removing")
-            text = text[:start] + """
+            text = _replace_tail(text, "type2_resolve_start", """
 ALTER TABLE dedup.encounter_tmp RENAME TO encounter_dedup;
 CREATE TABLE dedup.domain_redate_extrema AS
 SELECT NULL::BIGINT AS encounter_tmp_row_id, NULL::VARCHAR AS patient_id,
@@ -494,17 +510,18 @@ WHERE metric LIKE '%encounter_rows_removed';
 INSERT INTO dedup.deduplication_validation_metrics VALUES
     ('final', 'total_encounter_rows_changed', 0);
 CHECKPOINT;
-"""
+""")
     if settings.phase == "map":
         text = text.replace("__TYPE2_REASSIGN__", str(bool(plan.get("type_2_reassign", True))).lower())
         text = text.replace("__TYPE2_REDATE__", str(bool(plan.get("type_2_redate", True))).lower())
         if not plan.get("type_2_reassign", True):
-            start = text.index("CREATE TABLE dedup.encounter_swap AS")
-            end = text.index("CREATE TABLE stagedb.mapstage.lab_result_rewrite_map AS", start)
-            text = text[:start] + """
+            replacement = """
 ALTER TABLE dedup.encounter_tmp RENAME TO encounter_swap;
 CREATE VIEW dedup.encounter_tmp AS SELECT * FROM dedup.encounter_swap;
-\n""" + text[end:]
+\n"""
+            text = _replace_section(
+                text, "type2_reassign_start", "type2_reassign_end", replacement
+            )
     if settings.phase == "domain" and not plan.get("bypass"):
         source = "read_parquet(getvariable('tnx_dir') || '/__DOMAIN_PARQUET__')"
         if plan.get("type_3_reassign"):
@@ -516,49 +533,56 @@ CREATE VIEW dedup.encounter_tmp AS SELECT * FROM dedup.encounter_swap;
                 "AND e.encounter_id = t3.original_encounter_id)"
             )
         if not plan.get("type_2_reassign", True):
-            start = text.index("CREATE TABLE domainswap.__DOMAIN_DEDUP__ AS")
-            end = text.index("CREATE TABLE domainswap.domain_redate_extrema AS", start)
-            text = text[:start] + (
+            text = _replace_section(
+                text, "domain_reassign_start", "domain_reassign_end",
                 "CREATE TABLE domainswap.__DOMAIN_DEDUP__ AS\n"
-                f"SELECT * FROM {source};\n\n"
-            ) + text[end:]
+                f"SELECT * FROM {source};\n\n",
+            )
         else:
             text = text.replace("__DOMAIN_SOURCE__", source)
         if not plan.get("collect_redate_extrema", True):
-            start = text.index("CREATE TABLE domainswap.domain_redate_extrema AS")
-            end = text.index("SELECT 'Step 3 domain rewrite complete", start)
-            text = text[:start] + _empty_redate_extrema() + text[end:]
+            text = _replace_section(
+                text, "domain_extrema_start", "domain_extrema_end",
+                _empty_redate_extrema(),
+            )
     if settings.phase == "finalize" and not plan.get("bypass"):
         text = text.replace("__REMOVE_UNLINKED__", str(bool(plan.get("remove_unlinked", True))).lower())
         if plan.get("type_2_counts", True) and not plan.get("type_2_reassign", True):
-            start = text.index("SELECT 'Step 3: cleaning")
-            end = text.index("-- ------------------------------------------------------------\n-- Step 4:", start)
-            text = text[:start] + """
+            replacement = """
 INSERT INTO dedup.deduplication_validation_metrics VALUES
     ('step_3', 'step_3_encounter_rows_removed', 0);
-\n""" + text[end:]
+\n"""
+            text = _replace_section(
+                text, "finalize_step3_start", "finalize_step3_end", replacement
+            )
             text = text.replace("DROP TABLE dedup.encounter_tmp;", "DROP VIEW dedup.encounter_tmp;")
             text = text.replace(
                 "DROP TABLE dedup.encounter_swap;\nDROP VIEW dedup.encounter_tmp;",
                 "DROP VIEW dedup.encounter_tmp;\nDROP TABLE dedup.encounter_swap;",
             )
         elif plan.get("type_2_counts", True) and not plan.get("remove_unlinked", True):
-            start = text.index("CREATE OR REPLACE TABLE dedup.old_id_not_linked AS")
-            end = text.index("-- Minimal Step 3 validation", start)
-            text = text[:start] + """
+            replacement = """
 CREATE TABLE dedup.dateonly_cleanup_counts AS
 SELECT 0::BIGINT AS dateonly_unlinked_encounter_row_removal_count;
-\n""" + text[end:]
+\n"""
+            text = _replace_section(
+                text, "finalize_dateonly_cleanup_start",
+                "finalize_dateonly_cleanup_end", replacement,
+            )
         if plan.get("type_2_counts", True) and not plan.get("collect_redate_extrema", True):
-            start = text.index("SELECT 'Step 4: building")
-            end = text.index("INSERT INTO dedup.deduplication_validation_metrics\nSELECT 'final'", start)
-            drop_working_view = "DROP VIEW dedup.encounter_tmp;\n" if not plan.get("type_2_reassign", True) else "DROP TABLE dedup.encounter_tmp;\n"
-            text = text[:start] + """
-""" + drop_working_view + """
+            drop_working_view = (
+                "DROP VIEW dedup.encounter_tmp;\n"
+                if not plan.get("type_2_reassign", True)
+                else "DROP TABLE dedup.encounter_tmp;\n"
+            )
+            replacement = "\n" + drop_working_view + """
 ALTER TABLE dedup.encounter_swap RENAME TO encounter_dedup;
 INSERT INTO dedup.deduplication_validation_metrics VALUES
     ('step_4', 'step_4_encounter_rows_redated', 0);
-\n""" + text[end:]
+\n"""
+            text = _replace_section(
+                text, "finalize_step4_start", "finalize_step4_end", replacement
+            )
     if settings.phase == "finalize" and not plan.get("bypass") and not plan.get("type_2_counts", True):
         text = _common(template) + "CHECKPOINT;\n"
     domain = DOMAINS[settings.domain]

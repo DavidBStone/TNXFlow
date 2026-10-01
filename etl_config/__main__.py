@@ -35,7 +35,6 @@ def main():
         machine_resolved = resolve_machine(machine_supplied, resolved["temp_dir"])
         r_check = subprocess.run(
             [machine_resolved["executables"]["rscript"], "-e",
-             '.libPaths(c("/usr/local/lib/R/site-library", .libPaths())); '
              'p <- c("DatabaseConnector", "DataQualityDashboard", "duckdb"); '
              'm <- p[!vapply(p, requireNamespace, logical(1), quietly=TRUE)]; '
              'if (length(m)) { cat(paste(m, collapse=", ")); quit(status=1) }'],
@@ -43,7 +42,8 @@ def main():
         )
         if r_check.returncode:
             raise ConfigurationError("R dependencies unavailable: " +
-                                     (r_check.stdout.strip() or "configured Rscript failed"))
+                                     (r_check.stdout.strip() or r_check.stderr.strip()
+                                      or "configured Rscript failed"))
         print("R dependency validation passed.", file=sys.stderr)
         machine = {
             "source_file": str(machine_source),

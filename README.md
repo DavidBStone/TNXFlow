@@ -1,4 +1,11 @@
-# TriNetX Nextflow ETL
+# TNXFlow: A Nextflow pipeline for converting TriNetX EHR exports to OMOP CDM in DuckDB
+
+**TNXFlow** is a Nextflow pipeline that converts authorized, patient-level TriNetX 
+electronic health record exports into a single local DuckDB database in the OMOP 
+Common Data Model (CDM) format. It detects and resolves duplicate encounters using 
+configurable rules, maps clinical and oncology records using OHDSI vocabularies,
+and runs the OHDSI Data Quality Dashboard. Researchers can use the resulting database
+to query longitudinal patient records, work with cohorts, and reuse analyses written for OMOP.
 
 `bin/MAIN_launch_etl.sh` launches the complete workflow in `main.nf`.
 Configuration YAMLs are in `config/`; shell wrappers, SQL templates, and R code
@@ -270,3 +277,8 @@ provenance in the `readme_text` entry of `cdm.metadata`.
 
 The active `config/cohort.yaml` is local and excluded from version control. Delete it
 to enable the general default, or use `blocks: []`.
+
+## License
+
+This project is licensed under the MIT License.
+See the [LICENSE](LICENSE) file for details.

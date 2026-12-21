@@ -25,7 +25,7 @@ SCHEMA = {
                     ("nextflow", "java", "duckdb", "python", "rscript", "bash", "numactl", "time")},
     "resources": {"cpus": "auto_count", "cpu_percent": "percent",
                   "memory": "auto_size", "memory_percent": "percent",
-                  "respect_available_memory": "bool", "allow_overcommit": "bool",
+                  "respect_available_memory": "bool",
                   "duckdb_memory_percent": "percent"},
     "numa_mode": "numa",
     "worker_policy": {"target_threads_per_worker": "count", "min_memory_per_worker": "size"},
@@ -41,7 +41,7 @@ SCHEMA = {
             "count_consolidation": SERIAL, "prep": SERIAL, "map": SERIAL,
             "small_domains": PARALLEL, "large_domains": SERIAL, "merge": SERIAL, "finalize": SERIAL,
         },
-        "build_cdm": {"batch_count": "count", "serial_phases": SERIAL, "batches": PARALLEL,
+        "build_cdm": {"batch_count": "auto_count", "serial_phases": SERIAL, "batches": PARALLEL,
                       "finalize": {name: {**PARALLEL, "person_chunk_size": "count"} for name in DOMAINS},
                       "log_duckdb_output": "bool"},
         "final_omop_build": {**SERIAL, "max_temp_size": "size"},
@@ -66,6 +66,13 @@ def size_bytes(value, label):
     if size < 1:
         fail(label, "size must be at least one byte")
     return size
+
+
+def display_size(value):
+    for unit, divisor in (("TiB", 1024**4), ("GiB", 1024**3), ("MiB", 1024**2), ("KiB", 1024)):
+        if value >= divisor:
+            return f"{value / divisor:.2f} {unit}"
+    return f"{value} B"
 
 
 def validate(value, schema=SCHEMA, label="settings"):
@@ -105,6 +112,10 @@ def resolve_executables(settings):
         if command is None and name != "numactl":
             fail(f"executables.{name}", f"executable not found or not executable: {value}")
         resolved[name] = str(Path(command).absolute()) if command else value
+    sort = shutil.which("sort")
+    if not sort:
+        fail("executables", "GNU sort is required for raw deduplication")
+    resolved["sort"] = str(Path(sort).absolute())
     return resolved
 
 
@@ -253,7 +264,7 @@ def resolve_numa(mode, executable):
     return result
 
 
-def budget(value, capacity, percent, label, count=False, allow_overcommit=False):
+def budget(value, capacity, percent, label, count=False):
     if value == "auto":
         if capacity is None:
             fail(label, "automatic detection failed; provide an explicit value (see detection errors)")
@@ -266,21 +277,34 @@ def budget(value, capacity, percent, label, count=False, allow_overcommit=False)
         fail(label, "no usable capacity remains")
     # A fractional CPU quota still needs one software thread to make progress.
     limit = max(1, math.floor(capacity)) if count and capacity is not None else capacity
-    if limit is not None and value > limit and not allow_overcommit:
-        fail(label, f"requested {value} exceeds available capacity {limit}")
+    if limit is not None and value > limit:
+        requested = str(value) if count else display_size(value)
+        available = str(limit) if count else display_size(limit)
+        fail(label, f"requested {requested} exceeds available capacity {available}")
     return value
 
 
-def allocate_jobs(jobs, cpus, memory, spill, label, allow_overcommit=False):
+def allocate_jobs(jobs, cpus, memory, spill, label, task_memory=None):
     """Allocate remaining capacity equally, capping automatic thread allocations."""
     resolved = [deepcopy(job) for job in jobs]
     for key, total in (("threads", cpus), ("memory", memory)):
         explicit = [job[key] for job in jobs if job[key] != "auto"]
         requested = sum(v if key == "threads" else size_bytes(v, label) for v in explicit)
         automatic = len(jobs) - len(explicit)
-        if requested + automatic > total and not (key == "memory" and allow_overcommit and not automatic):
+        if requested + automatic > total:
+            if key == "memory":
+                fail(label, f"concurrent memory request {display_size(requested)} exceeds managed-memory budget {display_size(total)}")
             fail(label, f"concurrent {key} allocations exceed budget {total}")
         share = (total - requested) // automatic if automatic else 0
+        if key == "memory" and task_memory is not None:
+            reserved = sum((size_bytes(v, label) * task_memory + memory - 1) // memory for v in explicit)
+            if reserved + automatic > task_memory:
+                fail(label, f"concurrent task memory request {display_size(reserved)}, including headroom, exceeds ETL budget {display_size(task_memory)}")
+            if automatic:
+                task_share = (task_memory - reserved) // automatic
+                share = min(share, task_share * memory // task_memory)
+                if share < 1:
+                    fail(label, "insufficient memory for worker limits and headroom")
         for job in resolved:
             if job[key] == "auto":
                 job[key] = min(share, job["max_threads"]) if key == "threads" else share
@@ -308,9 +332,13 @@ def worker_count(phase, jobs, cpus, memory, policy, label, work_units=None):
     return max(1, min(ceiling, cpus // threads, memory // per_worker))
 
 
-def resolve_machine(settings, temp_dir):
+def resolve_machine(settings, temp_dir, raw_dir):
     """Validate settings, detect capacity, and return explicit stage allocations."""
     validate(settings)
+    if settings["resources"]["duckdb_memory_percent"] >= 100:
+        fail("resources.duckdb_memory_percent", "must be below 100 to reserve task memory headroom")
+    if settings["stages"]["raw_dedup"]["sort_memory_percent"] >= 100:
+        fail("raw_dedup.sort_memory_percent", "must be below 100 to reserve sort task memory headroom")
     result = deepcopy(settings)
     result["executables"] = resolve_executables(settings["executables"])
     detected = detect_resources(temp_dir)
@@ -328,14 +356,14 @@ def resolve_machine(settings, temp_dir):
         fail("resources.memory", f"automatic detection failed: {detected['errors']}; set explicit memory")
     memory = budget(resources["memory"], capacity, resources["memory_percent"], "resources.memory")
     pool = percent_of(memory, resources["duckdb_memory_percent"])
-    if pool < 1:
-        fail("resources.duckdb_memory_percent", "DuckDB memory pool is empty")
+    if pool < 1 or pool >= memory:
+        fail("resources.duckdb_memory_percent", "budget must leave at least one byte for managed memory and one for headroom")
     resources.update(cpus=cpus, memory=memory, duckdb_memory=pool)
     scratch = result["scratch"]
     if scratch["spill_limit"] == "auto" and detected["scratch_free"] is None:
         fail("scratch.spill_limit", f"automatic detection failed: {detected['errors']}; set an explicit size")
     spill = budget(scratch["spill_limit"], detected["scratch_free"], scratch["free_space_percent"],
-                   "scratch.spill_limit", allow_overcommit=resources["allow_overcommit"])
+                   "scratch.spill_limit")
     scratch["spill_limit"] = spill
     policy = result["worker_policy"]
     policy["min_memory_per_worker"] = size_bytes(policy["min_memory_per_worker"], "worker_policy.min_memory_per_worker")
@@ -343,13 +371,21 @@ def resolve_machine(settings, temp_dir):
     result["numa_mode"] = result["numa"]["mode"]
 
     def serial(phase, label):
-        phase.update(allocate_jobs([phase], cpus, pool, spill, label,
-                                   resources["allow_overcommit"])[0])
+        phase.update(allocate_jobs([phase], cpus, pool, spill, label, memory)[0])
 
     def parallel(phase, label, work_units=None):
         workers = worker_count(phase, [phase], cpus, pool, policy, label, work_units)
-        phase.update(allocate_jobs([phase] * workers, cpus, pool, spill, label,
-                                   resources["allow_overcommit"])[0])
+        while True:
+            try:
+                allocated = allocate_jobs([phase] * workers, cpus, pool, spill, label, memory)
+                below_minimum = phase["memory"] == "auto" and allocated[0]["memory"] < policy["min_memory_per_worker"]
+                if not below_minimum or workers == 1 or phase["workers"] != "auto":
+                    break
+            except ConfigurationError:
+                if workers == 1 or phase["workers"] != "auto":
+                    raise
+            workers -= 1
+        phase.update(allocated[0])
         phase["workers"] = workers
 
     stages = result["stages"]
@@ -368,8 +404,7 @@ def resolve_machine(settings, temp_dir):
         try:
             for wave in COUNT_WAVES[:2]:
                 jobs = [counts[name] for name in wave]
-                allocated = allocate_jobs(jobs, cpus, pool, spill, "duplicate_counts",
-                                          resources["allow_overcommit"])
+                allocated = allocate_jobs(jobs, cpus, pool, spill, "duplicate_counts", memory)
                 if any(job["memory"] == "auto" and resolved["memory"] < policy["min_memory_per_worker"]
                        for job, resolved in zip(jobs, allocated)):
                     workers = 1
@@ -381,13 +416,21 @@ def resolve_machine(settings, temp_dir):
         for start in range(0, len(wave), workers):
             names = list(wave[start:start + workers])
             allocated = allocate_jobs([counts[name] for name in names], cpus, pool, spill,
-                                      "duplicate_counts", resources["allow_overcommit"])
+                                      "duplicate_counts", memory)
             counts.update(zip(names, allocated))
             counts["waves"].append(names)
     parallel(dedup["small_domains"], "deduplication.small_domains", work_units=4)
     for name in ("count_consolidation", "prep", "map", "large_domains", "merge", "finalize"):
         serial(dedup[name], f"deduplication.{name}")
     build = stages["build_cdm"]
+    if build["batch_count"] == "auto":
+        csv_files = [path for path in Path(raw_dir).glob("*.csv") if path.is_file()]
+        if not csv_files:
+            fail("build_cdm.batch_count", f"cannot size automatically; no top-level CSV files in {raw_dir}")
+        raw_csv_bytes = sum(path.stat().st_size for path in csv_files)
+        batch_size_bytes = 192 * 1024**2
+        build["batch_count"] = max(1, (raw_csv_bytes + batch_size_bytes - 1) // batch_size_bytes)
+        result["detected"]["raw_csv_bytes"] = raw_csv_bytes
     serial(build["serial_phases"], "build_cdm.serial_phases")
     parallel(build["batches"], "build_cdm.batches", work_units=build["batch_count"])
     for name in DOMAINS:
@@ -398,7 +441,10 @@ def resolve_machine(settings, temp_dir):
             serial(phase, name)
         else:
             parallel(phase, name, work_units=1)
-        phase["spill_limit"] = budget(phase["max_temp_size"], detected["scratch_free"],
-                                      100, f"{name}.max_temp_size",
-                                      allow_overcommit=resources["allow_overcommit"])
+        phase["spill_limit"] = budget(phase["max_temp_size"], spill,
+                                      100, f"{name}.max_temp_size")
+    from .workers import task_settings
+
+    result["task_settings_version"] = 1
+    result["task_settings"] = task_settings(result)
     return result

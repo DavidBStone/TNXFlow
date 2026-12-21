@@ -13,6 +13,7 @@ from .renderers import (
     build_cdm,
     deduplication,
     duplicate_check,
+    format as format_renderer,
     final_omop_build,
 )
 
@@ -20,10 +21,18 @@ DEDUPLICATION_PHASES = deduplication.PHASES
 DEDUPLICATION_DOMAINS = tuple(deduplication.DOMAINS)
 DUPLICATE_COUNT_DOMAINS = tuple(deduplication.DUPLICATE_COUNT_DEFINITIONS)
 BUILD_CDM_PHASES = build_cdm.PHASES
+FORMAT_TABLES = format_renderer.TABLES
 
 
 def _write_output(args: argparse.Namespace, rendered_sql: str) -> None:
     Path(args.output).write_text(rendered_sql)
+
+
+def _json_object(value: str, label: str) -> dict:
+    parsed = json.loads(value)
+    if not isinstance(parsed, dict):
+        raise RendererError(f"{label} must be a JSON object")
+    return parsed
 
 
 def _render_duplicate_check(args: argparse.Namespace) -> None:
@@ -59,7 +68,9 @@ def _render_deduplication(args: argparse.Namespace) -> None:
         diagnosis_count_db=args.diagnosis_count_db,
         vitals_count_db=args.vitals_count_db,
         medication_count_db=args.medication_count_db,
-        execution_plan=json.loads(args.execution_plan_json),
+        execution_plan=_json_object(args.execution_plan_json, "execution plan"),
+        domain_databases=(_json_object(args.domain_databases_json, "domain databases")
+                          if args.domain_databases_json else None),
     )
     template = Path(args.template).read_text()
     _write_output(args, deduplication.render_sql(template, settings))
@@ -67,7 +78,7 @@ def _render_deduplication(args: argparse.Namespace) -> None:
 
 def _render_build_cdm(args: argparse.Namespace) -> None:
     settings = build_cdm.Settings(
-        cdm_policies=json.loads(args.cdm_policies_json),
+        cdm_policies=_json_object(args.cdm_policies_json, "CDM policies"),
         phase=args.phase,
         threads=args.threads,
         memory_limit=args.memory_limit,
@@ -111,6 +122,21 @@ def _render_final_omop_build(args: argparse.Namespace) -> None:
     )
     template = Path(args.template).read_text()
     _write_output(args, final_omop_build.render_sql(template, settings))
+
+
+def _render_format(args: argparse.Namespace) -> None:
+    settings = format_renderer.Settings(
+        table=args.table,
+        csv_path=args.csv,
+        output_path=args.parquet_output,
+        cdm_policies=json.loads(args.cdm_policies_json),
+        threads=args.threads,
+        memory_limit=args.memory_limit,
+        temp_dir=args.temp_dir,
+        max_temp_size=args.max_temp_size,
+    )
+    template = Path(args.template).read_text()
+    _write_output(args, format_renderer.render_sql(template, settings))
 
 
 def _nonempty(value: str) -> str:
@@ -170,67 +196,73 @@ def _add_duplicate_check_parser(subparsers: argparse._SubParsersAction) -> None:
 
 def _add_deduplication_parser(subparsers: argparse._SubParsersAction) -> None:
     parser = subparsers.add_parser(
-        "deduplication", help="Render a deduplication SQL phase"
+        "deduplication", help="Render a deduplication SQL phase",
+        description="Render one job. Paths and selectors are required only by phases that use them.",
     )
     _add_template_output(parser)
     parser.add_argument("--phase", required=True, choices=DEDUPLICATION_PHASES)
     _add_runtime_settings(parser)
-    parser.add_argument("--tnx-dir", required=True, type=_nonempty)
-    parser.add_argument("--duplicate-check-db", required=True, type=_nonempty)
-    parser.add_argument("--stage-db", required=True, type=_nonempty)
+    parser.add_argument("--tnx-dir", default="")
+    parser.add_argument("--duplicate-check-db", default="")
+    parser.add_argument("--stage-db", default="")
     parser.add_argument(
-        "--domain", required=True, choices=DEDUPLICATION_DOMAINS
+        "--domain", default="", choices=DEDUPLICATION_DOMAINS
     )
-    parser.add_argument("--domain-db", required=True, type=_nonempty)
+    parser.add_argument("--domain-db", default="")
+    parser.add_argument("--domain-databases-json", type=_nonempty,
+                        help="Complete domain-to-database map for one ordered merge job")
     parser.add_argument(
         "--duplicate-count-domain",
-        required=True,
+        default="",
         choices=DUPLICATE_COUNT_DOMAINS,
     )
-    parser.add_argument("--lab-count-db", required=True, type=_nonempty)
-    parser.add_argument("--procedure-count-db", required=True, type=_nonempty)
-    parser.add_argument("--diagnosis-count-db", required=True, type=_nonempty)
-    parser.add_argument("--vitals-count-db", required=True, type=_nonempty)
-    parser.add_argument("--medication-count-db", required=True, type=_nonempty)
+    parser.add_argument("--lab-count-db", default="")
+    parser.add_argument("--procedure-count-db", default="")
+    parser.add_argument("--diagnosis-count-db", default="")
+    parser.add_argument("--vitals-count-db", default="")
+    parser.add_argument("--medication-count-db", default="")
     parser.add_argument("--execution-plan-json", required=True, type=_nonempty)
     parser.set_defaults(handler=_render_deduplication)
 
 
 def _add_build_cdm_parser(subparsers: argparse._SubParsersAction) -> None:
-    parser = subparsers.add_parser("build-cdm", help="Render a CDM-build SQL phase")
+    parser = subparsers.add_parser(
+        "build-cdm", help="Render a CDM-build SQL phase",
+        description="Render one job. Paths, policies and selectors are required only by phases that use them.",
+    )
     _add_template_output(parser)
-    parser.add_argument("--cdm-policies-json", required=True)
+    parser.add_argument("--cdm-policies-json", default="{}", type=_nonempty)
     parser.add_argument("--phase", required=True, choices=BUILD_CDM_PHASES)
     _add_runtime_settings(parser)
-    parser.add_argument("--tnx-dir", required=True, type=_nonempty)
-    parser.add_argument("--source-db", required=True, type=_nonempty)
-    parser.add_argument("--vocab-dir", required=True, type=_nonempty)
-    parser.add_argument("--partition-db", required=True, type=_nonempty)
-    parser.add_argument("--batch-output-dir", required=True, type=_nonempty)
+    parser.add_argument("--tnx-dir", default="")
+    parser.add_argument("--source-db", default="")
+    parser.add_argument("--vocab-dir", default="")
+    parser.add_argument("--partition-db", default="")
+    parser.add_argument("--batch-output-dir", default="")
     parser.add_argument(
-        "--batch-metadata-output-dir", required=True, type=_nonempty
+        "--batch-metadata-output-dir", default=""
     )
-    parser.add_argument("--finalize-output-dir", required=True, type=_nonempty)
-    parser.add_argument("--batch-count", required=True, type=_positive_int)
+    parser.add_argument("--finalize-output-dir", default="")
+    parser.add_argument("--batch-count", type=_positive_int)
     parser.add_argument(
-        "--batch-remainder", required=True, type=_nonnegative_int
+        "--batch-remainder", type=_nonnegative_int
     )
-    parser.add_argument("--batch-id", required=True, type=_nonnegative_int)
+    parser.add_argument("--batch-id", type=_nonnegative_int)
     parser.add_argument(
-        "--condition-chunk-size", required=True, type=_positive_int
-    )
-    parser.add_argument(
-        "--procedure-chunk-size", required=True, type=_positive_int
+        "--condition-chunk-size", type=_positive_int
     )
     parser.add_argument(
-        "--measurement-chunk-size", required=True, type=_positive_int
+        "--procedure-chunk-size", type=_positive_int
     )
-    parser.add_argument("--drug-chunk-size", required=True, type=_positive_int)
     parser.add_argument(
-        "--observation-chunk-size", required=True, type=_positive_int
+        "--measurement-chunk-size", type=_positive_int
     )
-    parser.add_argument("--source-table", required=True)
-    parser.add_argument("--chunk-id", required=True, type=_nonnegative_int)
+    parser.add_argument("--drug-chunk-size", type=_positive_int)
+    parser.add_argument(
+        "--observation-chunk-size", type=_positive_int
+    )
+    parser.add_argument("--source-table", default="")
+    parser.add_argument("--chunk-id", type=_nonnegative_int)
     parser.set_defaults(handler=_render_build_cdm)
 
 
@@ -250,6 +282,17 @@ def _add_final_omop_build_parser(subparsers: argparse._SubParsersAction) -> None
     parser.set_defaults(handler=_render_final_omop_build)
 
 
+def _add_format_parser(subparsers: argparse._SubParsersAction) -> None:
+    parser = subparsers.add_parser("format", help="Render one formatted table")
+    _add_template_output(parser)
+    parser.add_argument("--table", required=True, choices=FORMAT_TABLES)
+    parser.add_argument("--csv", required=True, type=_nonempty)
+    parser.add_argument("--parquet-output", required=True, type=_nonempty)
+    parser.add_argument("--cdm-policies-json", required=True, type=_nonempty)
+    _add_runtime_settings(parser)
+    parser.set_defaults(handler=_render_format)
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="etl-sql-render",
@@ -260,6 +303,7 @@ def build_parser() -> argparse.ArgumentParser:
     _add_deduplication_parser(subparsers)
     _add_build_cdm_parser(subparsers)
     _add_final_omop_build_parser(subparsers)
+    _add_format_parser(subparsers)
     return parser
 
 

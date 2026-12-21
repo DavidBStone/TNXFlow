@@ -1,6 +1,8 @@
 """Render phase- and domain-specific deduplication SQL."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+
+from etl_config_resolver.deduplication.policy import VISIT_TYPES
 
 from ..common import (
     RendererError,
@@ -10,7 +12,9 @@ from ..common import (
     replace_literal_checked,
     replace_regex_once,
     replace_runtime_settings,
+    require_settings,
     sql_quote,
+    validate_runtime_settings,
 )
 
 
@@ -272,6 +276,10 @@ ELSE error('Duplicate-count grain validation failed: {name}') END;
 CHECKPOINT;
 """
 
+PHASE_ALIASES = {"count_domain": "duplicate_counts", "type2_map": "map"}
+MERGE_ORDER = ("procedure", "medication_drug", "diagnosis", "vitals",
+               "lab_result", "medication_ingredient")
+
 PHASES = (
     "duplicate_counts",
     "type3_map",
@@ -281,6 +289,7 @@ PHASES = (
     "domain",
     "merge",
     "finalize",
+    *PHASE_ALIASES,
 )
 
 
@@ -291,22 +300,25 @@ class Settings:
     memory_limit: str
     temp_dir: str
     max_temp_size: str
-    tnx_dir: str
-    duplicate_check_db: str
-    stage_db: str
-    domain: str
-    domain_db: str
-    duplicate_count_domain: str
-    lab_count_db: str
-    procedure_count_db: str
-    diagnosis_count_db: str
-    vitals_count_db: str
-    medication_count_db: str
+    tnx_dir: str = ""
+    duplicate_check_db: str = ""
+    stage_db: str = ""
+    domain: str = ""
+    domain_db: str = ""
+    duplicate_count_domain: str = ""
+    lab_count_db: str = ""
+    procedure_count_db: str = ""
+    diagnosis_count_db: str = ""
+    vitals_count_db: str = ""
+    medication_count_db: str = ""
     execution_plan: dict | None = None
+    domain_databases: dict[str, str] | None = None
 
 
 def _select_phase(text: str, phase: str) -> str:
     positions = marker_positions(text, MARKERS)
+    if list(positions.values()) != sorted(positions.values()):
+        raise RendererError("Deduplication phase markers are out of order")
     common = text[
         : positions["common_end"] + len(MARKERS["common_end"])
     ]
@@ -406,17 +418,51 @@ SELECT NULL::BIGINT AS encounter_tmp_row_id, NULL::VARCHAR AS patient_id,
 
 
 def render_sql(template: str, settings: Settings) -> str:
-    if settings.domain not in DOMAINS:
+    settings = replace(settings, phase=PHASE_ALIASES.get(settings.phase, settings.phase))
+    validate_runtime_settings(settings)
+    if settings.domain_databases is not None:
+        if settings.phase != "merge":
+            raise RendererError("domain_databases is only supported by the merge phase")
+        if (not isinstance(settings.domain_databases, dict)
+                or set(settings.domain_databases) != set(MERGE_ORDER)
+                or any(not isinstance(path, str) or not path.strip()
+                       for path in settings.domain_databases.values())):
+            raise RendererError("merge requires a database path for every domain: "
+                                + ", ".join(MERGE_ORDER))
+        return "\n".join(
+            render_sql(template, replace(settings, domain=domain,
+                       domain_db=settings.domain_databases[domain], domain_databases=None))
+            + "\nDETACH domainsrc;\n"
+            for domain in MERGE_ORDER
+        )
+    if settings.phase in ("domain", "merge") and settings.domain not in DOMAINS:
         raise RendererError(
             f"Unsupported deduplication domain: {settings.domain}"
         )
-    if settings.duplicate_count_domain not in DUPLICATE_COUNT_DEFINITIONS:
+    if (settings.phase == "duplicate_counts"
+            and settings.duplicate_count_domain not in DUPLICATE_COUNT_DEFINITIONS):
         raise RendererError(
             "Unsupported duplicate-count domain: "
             f"{settings.duplicate_count_domain}"
         )
 
+    if settings.execution_plan is not None and not isinstance(settings.execution_plan, dict):
+        raise RendererError("execution_plan must be a JSON object")
     plan = settings.execution_plan or {}
+    for name in ("bypass", "type_1_resolve", "type_2_counts", "type_3_counts",
+                 "type_3_reassign", "type_2_reassign", "type_2_redate",
+                 "remove_unlinked", "collect_redate_extrema"):
+        if name in plan and type(plan[name]) is not bool:
+            raise RendererError(f"execution_plan.{name} must be boolean")
+    eligibility = plan.get("encounter_eligibility", {})
+    if not isinstance(eligibility, dict) or any(type(value) is not bool for value in eligibility.values()):
+        raise RendererError("execution_plan.encounter_eligibility must contain booleans")
+    if plan.get("type_1_resolve", True) and "type_1_priority" in plan:
+        priority = plan["type_1_priority"]
+        if (not isinstance(priority, list) or len(priority) != len(VISIT_TYPES)
+                or any(not isinstance(value, str) for value in priority)
+                or set(priority) != set(VISIT_TYPES)):
+            raise RendererError("execution_plan.type_1_priority must contain every supported visit type once")
     text = _select_phase(template, settings.phase)
     if plan.get("bypass") and settings.phase in ("prep", "domain", "finalize"):
         text = _common(template) + _bypass_sql(settings.phase)
@@ -434,11 +480,10 @@ def render_sql(template: str, settings: Settings) -> str:
         else:
             text = text.replace("__T3_TOTAL_ID__", "t2.encounter_id")
             text = text.replace("__T3_TOTAL_JOIN__", "")
-    if (settings.phase == "duplicate_counts" and settings.execution_plan
-            and settings.execution_plan["type_3_counts"]):
+    if settings.phase == "duplicate_counts" and plan.get("type_3_counts", False):
         common = text[:text.index(MARKERS["common_end"]) + len(MARKERS["common_end"])]
         text = common + "\n" + _shared_count_sql(
-            settings.duplicate_count_domain, settings.execution_plan["type_2_counts"]
+            settings.duplicate_count_domain, plan.get("type_2_counts", True)
         )
     if settings.phase == "prep" and not plan.get("bypass"):
         if plan.get("type_3_reassign"):
@@ -585,10 +630,10 @@ INSERT INTO dedup.deduplication_validation_metrics VALUES
             )
     if settings.phase == "finalize" and not plan.get("bypass") and not plan.get("type_2_counts", True):
         text = _common(template) + "CHECKPOINT;\n"
-    domain = DOMAINS[settings.domain]
-    duplicate_table, duplicate_columns = DUPLICATE_COUNT_DEFINITIONS[
-        settings.duplicate_count_domain
-    ]
+    domain = DOMAINS.get(settings.domain, {})
+    duplicate_table, duplicate_columns = DUPLICATE_COUNT_DEFINITIONS.get(
+        settings.duplicate_count_domain, ("", "")
+    )
 
     text = replace_runtime_settings(
         text,
@@ -597,39 +642,45 @@ INSERT INTO dedup.deduplication_validation_metrics VALUES
         temp_dir=settings.temp_dir,
         max_temp_size=settings.max_temp_size,
     )
-    text = replace_regex_once(
-        text,
-        r"^SET\s+VARIABLE\s+tnx_dir\s*=.*;$",
-        f"SET VARIABLE tnx_dir = '{sql_quote(settings.tnx_dir)}';",
-        "SET VARIABLE tnx_dir",
-    )
+    # Stored duplicate-check views also read this session variable, even when
+    # the selected SQL only names an attached view rather than parquet_scan.
+    if "getvariable('tnx_dir')" in text or settings.phase in ("duplicate_counts", "type3_map"):
+        require_settings(settings, ("tnx_dir",))
+        if not isinstance(settings.tnx_dir, str):
+            raise RendererError("tnx_dir must be a path string")
+        text = replace_regex_once(
+            text, r"^SET\s+VARIABLE\s+tnx_dir\s*=.*;$",
+            f"SET VARIABLE tnx_dir = '{sql_quote(settings.tnx_dir)}';", "tnx_dir",
+        )
+    else:
+        text = replace_regex_once(
+            text, r"^SET\s+VARIABLE\s+tnx_dir\s*=.*;$", "", "tnx_dir",
+        )
+    path_fields = {
+        "__DUPCHECK_DB__": "duplicate_check_db", "__STAGE_DB__": "stage_db",
+        "__DOMAIN_DB__": "domain_db", "__LAB_DUPLICATE_COUNT_DB__": "lab_count_db",
+        "__PROCEDURE_DUPLICATE_COUNT_DB__": "procedure_count_db",
+        "__DIAGNOSIS_DUPLICATE_COUNT_DB__": "diagnosis_count_db",
+        "__VITALS_DUPLICATE_COUNT_DB__": "vitals_count_db",
+        "__MEDICATION_DUPLICATE_COUNT_DB__": "medication_count_db",
+    }
+    require_settings(settings, tuple(name for token, name in path_fields.items() if token in text))
+    for token, name in path_fields.items():
+        if token in text and not isinstance(getattr(settings, name), str):
+            raise RendererError(f"{name} must be a path string")
     text = replace_known_literals(
         text,
         {
-            "__DUPCHECK_DB__": sql_quote(settings.duplicate_check_db),
-            "__STAGE_DB__": sql_quote(settings.stage_db),
-            "__DOMAIN_DB__": sql_quote(settings.domain_db),
+            **{token: sql_quote(getattr(settings, name)) for token, name in path_fields.items()
+               if token in text},
             "__DOMAIN_NAME__": settings.domain,
-            "__DOMAIN_PARQUET__": domain["parquet"],
-            "__DOMAIN_MAP__": domain["map"],
-            "__DOMAIN_DEDUP__": domain["dedup"],
-            "__DOMAIN_DATE_COL__": domain["date_col"],
+            "__DOMAIN_PARQUET__": domain.get("parquet", ""),
+            "__DOMAIN_MAP__": domain.get("map", ""),
+            "__DOMAIN_DEDUP__": domain.get("dedup", ""),
+            "__DOMAIN_DATE_COL__": domain.get("date_col", ""),
             "__DUPLICATE_COUNT_NAME__": settings.duplicate_count_domain,
             "__DUPLICATE_COUNT_TABLE__": duplicate_table,
             "__DUPLICATE_COUNT_COLUMNS__": duplicate_columns,
-            "__LAB_DUPLICATE_COUNT_DB__": sql_quote(settings.lab_count_db),
-            "__PROCEDURE_DUPLICATE_COUNT_DB__": sql_quote(
-                settings.procedure_count_db
-            ),
-            "__DIAGNOSIS_DUPLICATE_COUNT_DB__": sql_quote(
-                settings.diagnosis_count_db
-            ),
-            "__VITALS_DUPLICATE_COUNT_DB__": sql_quote(
-                settings.vitals_count_db
-            ),
-            "__MEDICATION_DUPLICATE_COUNT_DB__": sql_quote(
-                settings.medication_count_db
-            ),
         },
     )
     return ensure_no_placeholders(text)

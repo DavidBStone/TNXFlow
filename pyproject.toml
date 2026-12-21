@@ -5,13 +5,14 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "trinetx-etl-sql-renderer"
 version = "0.1.0"
-description = "Internal SQL renderers for the TriNetX-to-OMOP ETL pipeline"
+description = "Configuration, SQL rendering, and state helpers for the TriNetX-to-OMOP ETL pipeline"
 requires-python = ">=3.10"
 dependencies = ["PyYAML>=6.0,<7"]
 
 [project.scripts]
 etl-sql-render = "etl_sql_renderer.cli:main"
+etl-workflow = "etl_workflow.__main__:main"
 
 [tool.setuptools.packages.find]
-include = ["etl_sql_renderer*", "etl_config_resolver*"]
+include = ["etl_sql_renderer*", "etl_config_resolver*", "etl_workflow*"]
 

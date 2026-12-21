@@ -8,14 +8,14 @@ set -euo pipefail
 # Runs OHDSI DataQualityDashboard against the final OMOP database.
 [[ $# -eq 0 ]] || { echo "This wrapper accepts no command-line arguments; run it through Nextflow." >&2; exit 2; }
 
-NUMACTL_BIN="${NUMACTL_BIN:?Set NUMACTL_BIN through Nextflow}"
-NUMA_NODES="${NUMA_NODES?Set NUMA_NODES through Nextflow}"
 RSCRIPT_BIN="${RSCRIPT_BIN:?Set RSCRIPT_BIN through Nextflow}"
+DQD_PHASE="${DQD_PHASE:-all}"
+case "$DQD_PHASE" in checks|import|all) ;; *) echo 'Invalid DQD_PHASE' >&2; exit 2 ;; esac
 
 STAMP="$(date +%F_%H%M%S)"
 
 OMOP_DIR="${OMOP_DIR:?Set OMOP_DIR through Nextflow}"
-DB_FILE="$OMOP_DIR/Trinetx_OMOP_final.duckdb"
+DB_FILE="${DB_FILE:-$OMOP_DIR/Trinetx_OMOP_final.duckdb}"
 DQD_OUTPUT_DIR="${DQD_OUTPUT_DIR:?Set DQD_OUTPUT_DIR through Nextflow}"
 LOG_DIR="${LOG_DIR:?Set LOG_DIR through Nextflow}"
 R_SCRIPT="${R_SCRIPT:?Set R_SCRIPT through Nextflow}"
@@ -31,13 +31,13 @@ DUCKDB_THREADS="${DUCKDB_THREADS:?Set DUCKDB_THREADS through Nextflow}"
 DUCKDB_MEMORY_LIMIT="${DUCKDB_MEMORY_LIMIT:?Set DUCKDB_MEMORY_LIMIT through Nextflow}"
 DUCKDB_MAX_TEMP_SIZE="${DUCKDB_MAX_TEMP_SIZE:?Set DUCKDB_MAX_TEMP_SIZE through Nextflow}"
 TEMP_BASE="${TEMP_BASE:?Set TEMP_BASE through Nextflow}"
-NUMACTL="${NUMACTL:?Set NUMACTL through Nextflow}"
+NUMACTL="${NUMACTL:-0}"
 KEEP_TEMP="${KEEP_TEMP:?Set KEEP_TEMP through Nextflow}"
-RUN_ID="dqd_${STAMP}_$$"
-LOG_FILE="$LOG_DIR/omop_data_quality_check_${STAMP}.log"
-DQD_JSON_FILE="$DQD_OUTPUT_DIR/dqd_results_${RUN_ID}.json"
-DQD_CSV_FILE="$DQD_OUTPUT_DIR/dqd_results_${RUN_ID}.csv"
-DUCKDB_EXTENSION_DIR="$DQD_OUTPUT_DIR/duckdb_extensions"
+RUN_ID="${RUN_ID:-dqd_${STAMP}_$$}"
+LOG_FILE="$LOG_DIR/omop_data_quality_check_${STAMP}_$$.log"
+DQD_JSON_FILE="${DQD_JSON_FILE:-$DQD_OUTPUT_DIR/dqd_results_${RUN_ID}.json}"
+DQD_CSV_FILE="${DQD_CSV_FILE:-$DQD_OUTPUT_DIR/dqd_results_${RUN_ID}.csv}"
+DUCKDB_EXTENSION_DIR="${DUCKDB_EXTENSION_DIR:-$DQD_OUTPUT_DIR/duckdb_extensions}"
 
 ###############################################################################
 # Working directories and cleanup
@@ -45,12 +45,17 @@ DUCKDB_EXTENSION_DIR="$DQD_OUTPUT_DIR/duckdb_extensions"
 
 TEMP_DIR="$TEMP_BASE/${RUN_ID}"
 
-rm -f -- "$DQD_JSON_FILE" "$DQD_CSV_FILE"
+if [[ "$DQD_PHASE" != "import" ]]; then
+  rm -f -- "$DQD_JSON_FILE" "$DQD_CSV_FILE"
+fi
 mkdir -p "$LOG_DIR" "$DQD_OUTPUT_DIR" "$TEMP_DIR"
 
 cleanup() {
   local status=$?
   trap - EXIT INT TERM HUP
+  if [[ "$status" -ne 0 ]]; then
+    log "FAILED R/DQD job exit_status=$status"
+  fi
   if [[ "$KEEP_TEMP" != "1" ]]; then
     rm -rf -- "$TEMP_DIR" || true
   else
@@ -76,12 +81,24 @@ log() {
 command -v "$RSCRIPT_BIN" >/dev/null 2>&1 || { echo "Rscript not found" >&2; exit 2; }
 [[ -f "$DB_FILE" ]] || { echo "Missing DB_FILE: $DB_FILE" >&2; exit 2; }
 [[ -f "$R_SCRIPT" ]] || { echo "Missing R_SCRIPT: $R_SCRIPT" >&2; exit 2; }
+case "$NUMACTL" in
+  0) ;;
+  1)
+    NUMACTL_BIN="${NUMACTL_BIN:?Set NUMACTL_BIN when NUMACTL=1}"
+    NUMA_NODES="${NUMA_NODES:?Set NUMA_NODES when NUMACTL=1}"
+    command -v "$NUMACTL_BIN" >/dev/null 2>&1 || { echo "numactl not found: $NUMACTL_BIN" >&2; exit 2; }
+    ;;
+  *)
+    echo "NUMACTL must be 0 or 1, got: $NUMACTL" >&2
+    exit 2
+    ;;
+esac
 
 ###############################################################################
 # Execution staging
 ###############################################################################
 
-export DB_FILE DQD_OUTPUT_DIR LOG_DIR
+export DB_FILE DQD_OUTPUT_DIR LOG_DIR DQD_PHASE
 unset CDM_SOURCE_NAME CDM_VERSION
 export CDM_SCHEMA VOCAB_SCHEMA COHORT_SCHEMA RESULTS_SCHEMA RESULTS_TABLE
 export DQD_THREADS DUCKDB_THREADS DUCKDB_MEMORY_LIMIT DUCKDB_MAX_TEMP_SIZE TEMP_DIR KEEP_TEMP RUN_ID

@@ -13,15 +13,13 @@ DERIVED_PATHS = {
     "logs_dir": ("output_root", "logs"),
     "nextflow_dir": ("output_root", "nextflow"),
     "state_dir": ("nextflow_dir", "state"),
-    "nextflow_work_dir": ("nextflow_dir", "work"),
+    "nextflow_work_dir": ("temp_dir", "work"),
     "nextflow_cache_dir": ("nextflow_dir", ".nextflow"),
     "nextflow_logs_dir": ("nextflow_dir", "logs"),
 }
-PATH_KEYS = (*SOURCES, "output_root", *DERIVED_PATHS, "temp_dir")
+PATH_KEYS = (*SOURCES, "output_root", "temp_dir", *DERIVED_PATHS)
 REQUIRED_KEYS = ("config_version", *SOURCES, "output_root", "temp_dir")
-WRAPPERS = ("dedup_trinetx.sh", "run_format_trinetx.sh", "run_trinetx_duplicate_check.sh",
-            "run_trinetx_deduplication.sh", "run_build_cdm.sh",
-            "run_final_omop_build.sh", "run_omop_data_quality_check.sh")
+EXECUTION_HELPERS = ("dedup_trinetx.sh", "run_duckdb.sh", "run_omop_data_quality_check.sh")
 SQL_FILES = ("format_trinetx.sql", "trinetx_duplicate_check.sql", "trinetx_deduplication.sql",
              "build_cdm.sql", "final_omop_build.sql")
 
@@ -62,6 +60,8 @@ def resolve_paths(settings, launch_dir):
             path = Path(value)
             if key in DERIVED_PATHS and not path.is_absolute():
                 parent, _ = DERIVED_PATHS[key]
+                if key == "nextflow_work_dir":
+                    parent = "nextflow_dir"
                 paths[key] = (paths[parent] / path).resolve()
             else:
                 paths[key] = (Path(launch_dir) / path).resolve()
@@ -89,6 +89,7 @@ def resolve_paths(settings, launch_dir):
                 continue
             child = paths[other]
             allowed = key == "output_root" or (key == "omop_dir" and other == "dqd_output_dir") or (
+                key == "temp_dir" and other == "nextflow_work_dir") or (
                 key == "nextflow_dir" and other in (
                     "state_dir", "nextflow_work_dir", "nextflow_cache_dir", "nextflow_logs_dir"))
             if child == dest or (dest in child.parents and not allowed):
@@ -122,13 +123,17 @@ def resolve_paths(settings, launch_dir):
 def validate_source_files(paths, workflow_dir):
     if Path(paths["project_dir"]) != Path(workflow_dir).resolve():
         _fail("project_dir must identify the workflow installed with this launcher")
-    required = [("etl_dir", name) for name in WRAPPERS]
+    required = [("etl_dir", name) for name in EXECUTION_HELPERS]
     required += [("sql_dir", name) for name in SQL_FILES]
     required += [("r_dir", "omop_data_quality_check.R"),
                  ("project_dir", "main.nf"),
                  ("project_dir", "nextflow.config"),
                  ("project_dir", "bin/MAIN_launch_etl.sh"),
-                 ("project_dir", "bin/etl_state_check.sh")]
+                 ("project_dir", "bin/etl_preflight.sh"),
+                 ("project_dir", "etl_config_resolver/__main__.py"),
+                 ("project_dir", "etl_config_resolver/workers.py"),
+                 ("project_dir", "etl_sql_renderer/__main__.py"),
+                 ("project_dir", "etl_workflow/__main__.py")]
     for key, name in required:
         path = Path(paths[key]) / name
         if not path.is_file() or not os.access(path, os.R_OK):

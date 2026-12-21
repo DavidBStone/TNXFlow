@@ -60,10 +60,17 @@ scratch/
 # --- Python, R, VS Code, and OS clutter ---
 __pycache__/
 *.py[cod]
+.venv/
+venv/
+build/
+dist/
+*.egg-info/
+*.whl
 .Rhistory
 .RData
 .Rproj.user/
 .vscode/
+*.code-workspace
 .DS_Store
 Thumbs.db
 
@@ -77,7 +84,6 @@ potential_deduplication_types_summary.md
 ETL_pipeline_fig.txt
 FULL_Trinetx_OMOP_database_description.txt
 deduplication_logic.md
-joss.code-workspace
 publication_spec.md
 ETL_design_spec.md
 wrapper_conformity_check.txt
@@ -99,7 +105,11 @@ safe/
 
 # --- Nextflow runtime artifacts ---
 /.nextflow/
+/.nextflow.log*
 /nextflow_home/
+/work/
+/raw/
+/vocab/
 
 # Default local ETL outputs and run snapshots
 /etl_output*/
@@ -109,3 +119,14 @@ safe/
 
 # Local cohort selectors may contain research-specific query codes.
 /config/cohort.yaml
+
+# ADDITIONAL
+/config/machine.yaml
+/config/paths.yaml
+/docs
+/docs/ETL_Software_Documentation.md
+README.md
+
+
+
+

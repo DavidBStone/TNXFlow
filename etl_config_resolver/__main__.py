@@ -33,7 +33,7 @@ def main():
         print("Path configuration validation passed.", file=sys.stderr)
 
         machine_supplied = load_yaml(machine_source)
-        machine_resolved = resolve_machine(machine_supplied, resolved["temp_dir"])
+        machine_resolved = resolve_machine(machine_supplied, resolved["temp_dir"], resolved["raw_dir"])
         r_check = subprocess.run(
             [machine_resolved["executables"]["rscript"], "-e",
              'p <- c("DatabaseConnector", "DataQualityDashboard", "duckdb"); '
@@ -91,14 +91,32 @@ def main():
     else:
         print("Optional cohort.yaml absent; cohort dates will use observation periods.", file=sys.stderr)
     resources = machine_resolved["resources"]
+    build_settings = machine_resolved["stages"]["build_cdm"]
+    if machine_supplied["stages"]["build_cdm"]["batch_count"] == "auto":
+        print(f"CDM batch count: {build_settings['batch_count']} from "
+              f"{machine_resolved['detected']['raw_csv_bytes']} raw CSV bytes "
+              "(192 MiB per batch).", file=sys.stderr)
     print(f"Machine allocation: {resources['cpus']} logical CPUs; "
           f"{resources['memory'] / 1024**3:.2f} GiB ETL memory; "
           f"{resources['duckdb_memory'] / 1024**3:.2f} GiB DuckDB memory pool.", file=sys.stderr)
+    for stage, phases in machine_resolved["task_settings"].items():
+        for phase, task in phases.items():
+            print(f"Worker {stage}.{phase}: cpus={task['cpus']}; "
+                  f"task_memory_bytes={task['memory']}; engine_memory_bytes={task['engine_memory']}; "
+                  f"headroom_bytes={task['memory_headroom']}; max_forks={task['max_forks']}; "
+                  f"spill_bytes={task['spill_limit']}", file=sys.stderr)
     numa = machine_resolved["numa"]
     print(f"NUMA: {numa['mode']} ({numa['reason']}).", file=sys.stderr)
     for name, error in machine_resolved["detected"]["errors"].items():
         print(f"Detection notice ({name}): {error}", file=sys.stderr)
     print(f"Configuration snapshot: {target}", file=sys.stderr)
+    from etl_workflow.artifacts import capacity_report
+    for volume in capacity_report(resolved):
+        print(f"Storage {volume['name']}: {volume['free_bytes']} bytes free; "
+              f"filesystem_device={volume['filesystem_device']}; path={volume['path']}", file=sys.stderr)
+    print("Work artifacts are retained until each stage publishes successfully, then cleaned up; "
+          "spill limits exclude retained databases and exports. "
+          "GNU sort spill is a planning allowance, not an enforced cap.", file=sys.stderr)
     # stdout is a private NUL-delimited protocol, never shell source/eval.
     for value in (str(target), resolved["nextflow_work_dir"],
                   resolved["nextflow_cache_dir"], resolved["nextflow_logs_dir"],

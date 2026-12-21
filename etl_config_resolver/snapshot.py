@@ -14,12 +14,10 @@ def fingerprint(value):
 def write_snapshot(source, supplied, resolved, launch_dir, machine=None, cdm_policies=None,
                    deduplication=None, cohort=None):
     root = Path(resolved["nextflow_dir"]) / "runs"
-    root.mkdir(parents=True, exist_ok=True)
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S.%fZ")
-    run = Path(tempfile.mkdtemp(prefix=stamp + "_", dir=root))
     document = {
         "snapshot_version": 1, "config_version": supplied["config_version"],
-        "created_at": stamp, "run_id": run.name,
+        "created_at": stamp,
         "source_file": str(Path(source).resolve()), "launch_dir": str(Path(launch_dir).resolve()),
         "supplied": supplied, "resolved": resolved,
         "paths_fingerprint": fingerprint({"config_version": 1, "resolved": resolved}),
@@ -79,6 +77,14 @@ def write_snapshot(source, supplied, resolved, launch_dir, machine=None, cdm_pol
                 "OMOP_DQD": settings_fingerprint,
             },
         }
+    if machine is not None and cdm_policies is not None and deduplication is not None and cohort is not None:
+        from .workers import snapshot_task_settings
+
+        document["task_settings_version"] = 1
+        document["task_settings"] = snapshot_task_settings(document)
+    root.mkdir(parents=True, exist_ok=True)
+    run = Path(tempfile.mkdtemp(prefix=stamp + "_", dir=root))
+    document["run_id"] = run.name
     temporary = run / ".config.resolved.json.tmp"
     target = run / "config.resolved.json"
     try:

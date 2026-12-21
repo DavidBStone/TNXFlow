@@ -3,13 +3,34 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 
 PLACEHOLDER_PATTERN = re.compile(r"__[A-Z][A-Z0-9_]*__")
 
 
 class RendererError(ValueError):
     """Raised when a SQL template cannot be rendered safely."""
+
+
+def require_settings(settings: object, names: Sequence[str]) -> None:
+    """Reject missing inputs for the selected job, without inspecting data."""
+    missing = []
+    for name in names:
+        value = getattr(settings, name, None)
+        if value is None or (isinstance(value, str) and not value.strip()):
+            missing.append(name)
+    if missing:
+        options = ", ".join("--" + name.replace("_", "-") for name in missing)
+        raise RendererError(f"{settings.phase} phase requires {options}")
+
+
+def validate_runtime_settings(settings: object) -> None:
+    if type(settings.threads) is not int or settings.threads < 1:
+        raise RendererError("threads must be a positive integer")
+    for name in ("memory_limit", "temp_dir", "max_temp_size"):
+        value = getattr(settings, name)
+        if not isinstance(value, str) or not value.strip():
+            raise RendererError(f"{name} must be nonempty text")
 
 
 def sql_quote(value: str) -> str:
